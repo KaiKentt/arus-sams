@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
 import { supabase } from "../../supabaseClient";
+import { deleteStaffAccount } from "../../utils/staffAccounts";
 import Button from "../../components/ui/Button";
 import Card from "../../components/ui/Card";
 import Badge from "../../components/ui/Badge";
@@ -146,13 +147,9 @@ export default function SuperAdminDashboard() {
     );
     if (!confirmDelete) return;
 
-    const { error: dbError } = await supabase
-      .from("staff")
-      .delete()
-      .eq("id", staffId);
-
-    if (dbError) {
-      alert("Failed to delete user.\n\nError: " + dbError.message);
+    const errorMessage = await deleteStaffAccount(staffId);
+    if (errorMessage) {
+      alert("Failed to delete user.\n\nError: " + errorMessage);
       return;
     }
 

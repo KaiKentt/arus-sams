@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import { supabase } from "../../supabaseClient";
+import { deleteStaffAccount } from "../../utils/staffAccounts";
 import AdminStaffTable from "./AdminStaffTable";
 import AdminAddStaffForm from "./AdminAddStaffForm";
 import AdminEditStaffForm from "./AdminEditStaffForm";
@@ -47,9 +48,9 @@ const AdminDashboard = ({ schoolId, onNavigate }) => {
     const confirmDelete = window.confirm(`Are you sure you want to permanently delete ${staffName}'s access profile?`);
     if (!confirmDelete) return;
 
-    const { error } = await supabase.from("staff").delete().eq("id", staffId);
-    if (error) {
-      alert("Failed to delete staff: " + error.message);
+    const errorMessage = await deleteStaffAccount(staffId);
+    if (errorMessage) {
+      alert("Failed to delete staff: " + errorMessage);
     } else {
       fetchStaffList(); 
     }
