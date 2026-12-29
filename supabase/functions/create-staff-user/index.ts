@@ -1,5 +1,6 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts"
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2"
+import { adminKey } from "../_shared/adminKey.ts"
 import { getCaller, staffChangeError } from "../_shared/staffAccess.ts"
 
 // 1. Setup CORS so your React app is allowed to communicate with this function
@@ -18,7 +19,7 @@ serve(async (req) => {
     // 3. Initialize the Admin Client using Deno's built-in environment variables
     // These keys are automatically provided to the function by Supabase
     const supabaseUrl = Deno.env.get('SUPABASE_URL') ?? ''
-    const supabaseServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? ''
+    const supabaseServiceKey = adminKey((name) => Deno.env.get(name))
 
     const supabaseAdmin = createClient(supabaseUrl, supabaseServiceKey, {
       auth: {
