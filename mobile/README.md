@@ -25,7 +25,7 @@ See `MODULES.md` for module status, the fixes made while porting, and the FYP2 f
    npm install
    ```
 3. Create your environment file. Copy `.env.example` to a new file named `.env`, then set
-   `EXPO_PUBLIC_SUPABASE_ANON_KEY` to the same anon key the web app uses
+   `EXPO_PUBLIC_SUPABASE_ANON_KEY` to the same publishable key the web app uses
    (it's in `../src/supabaseClient.js`). Optionally set `EXPO_PUBLIC_WEB_URL` to the
    deployed web dashboard so password-reset emails open its Update Password page.
 4. Check typing:
