@@ -4,8 +4,10 @@ import { adminKey, isAuthorizedServiceRequest } from "../_shared/adminKey.ts";
 import { floodAlertDispatchError } from "../_shared/staffAccess.ts";
 import {
   UUID_REGEX,
+  broadcastAlertToOptedInStaff,
   executeFloodAlertAction,
   notifyHeadmastersForPendingAlert,
+  resolveAlertEscalation,
 } from "../_shared/floodAlertActions.ts";
 
 const corsHeaders = {
@@ -14,6 +16,8 @@ const corsHeaders = {
     "authorization, x-client-info, apikey, content-type, x-internal-secret",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
+
+const DEFAULT_DEMO_STATION_ID = "SIM-BATU-KAWA";
 
 const SIMULATED_TIERS: Record<
   "alert" | "warning" | "danger",
@@ -59,6 +63,7 @@ serve(async (req) => {
       mode?: unknown;
       alert_id?: unknown;
       school_id?: unknown;
+      station_id?: unknown;
       tier?: unknown;
       action?: unknown;
       note?: unknown;
@@ -112,6 +117,43 @@ serve(async (req) => {
         );
       }
 
+      const escalation = await resolveAlertEscalation(supabaseAdmin, {
+        schoolId: alert.school_id,
+        stationId: alert.station_id,
+        tier: alert.tier,
+        currentAlertId: alert.id,
+      });
+
+      if (!escalation.requiresVerification) {
+        const result = await executeFloodAlertAction({
+          supabaseAdmin,
+          botToken,
+          alert,
+          caller: null,
+          verifiedBy: escalation.carriedVerifiedBy ?? null,
+          action: "broadcast",
+        });
+
+        if (!result.ok) {
+          return jsonResponse({ error: result.error }, result.status);
+        }
+
+        return jsonResponse(
+          {
+            ok: true,
+            mode: "notify_headmaster",
+            status: "broadcast",
+            auto_broadcast: true,
+            escalation_reason: escalation.reason,
+            sent_count: result.status === "broadcast" ? result.sent_count : 0,
+            failed_count:
+              result.status === "broadcast" ? result.failed_count : 0,
+            notified_count: 0,
+          },
+          200
+        );
+      }
+
       const { notifiedCount, failedCount } =
         await notifyHeadmastersForPendingAlert(supabaseAdmin, botToken, alert);
 
@@ -120,6 +162,9 @@ serve(async (req) => {
         {
           ok: true,
           mode: "notify_headmaster",
+          status: "pending_verification",
+          auto_broadcast: false,
+          escalation_reason: escalation.reason,
           notified_count: notifiedCount,
           failed_count: failedCount,
         },
@@ -153,10 +198,14 @@ serve(async (req) => {
     if (
       action !== "broadcast" &&
       action !== "dismiss" &&
-      action !== "simulate"
+      action !== "simulate" &&
+      action !== "reset_demo"
     ) {
       return jsonResponse(
-        { error: 'action must be "broadcast", "dismiss", or "simulate".' },
+        {
+          error:
+            'action must be "broadcast", "dismiss", "simulate", or "reset_demo".',
+        },
         400
       );
     }
@@ -183,6 +232,53 @@ serve(async (req) => {
       );
     }
 
+    // Reset simulated demo alerts for a school + demo station so escalation starts clean
+    if (action === "reset_demo") {
+      const targetSchoolId =
+        typeof body?.school_id === "string" ? body.school_id.trim() : "";
+      if (!UUID_REGEX.test(targetSchoolId)) {
+        return jsonResponse(
+          { error: "A valid school_id (UUID) is required." },
+          400
+        );
+      }
+
+      const resetDenied = floodAlertDispatchError(caller, targetSchoolId);
+      if (resetDenied) {
+        return jsonResponse({ error: resetDenied.error }, resetDenied.status);
+      }
+
+      const requestedStationId =
+        typeof body?.station_id === "string" ? body.station_id.trim() : "";
+      const stationIdsToReset = requestedStationId
+        ? [requestedStationId]
+        : [DEFAULT_DEMO_STATION_ID, "TEST-DEMO"];
+
+      const { data: resetRows, error: resetError } = await supabaseAdmin
+        .from("flood_alerts")
+        .update({
+          status: "dismissed",
+          verified_by: caller.id,
+          verified_at: new Date().toISOString(),
+        })
+        .eq("school_id", targetSchoolId)
+        .in("station_id", stationIdsToReset)
+        .in("status", ["pending_verification", "broadcast"])
+        .select("id");
+
+      if (resetError) throw resetError;
+
+      return jsonResponse(
+        {
+          ok: true,
+          action: "reset_demo",
+          station_id: stationIdsToReset[0],
+          reset_count: resetRows?.length ?? 0,
+        },
+        200
+      );
+    }
+
     // Simulate test alert flow (for live viva demos & testing)
     if (action === "simulate") {
       const targetSchoolId =
@@ -198,6 +294,11 @@ serve(async (req) => {
       if (simDenied) {
         return jsonResponse({ error: simDenied.error }, simDenied.status);
       }
+
+      const demoStationId =
+        typeof body?.station_id === "string" && body.station_id.trim()
+          ? body.station_id.trim()
+          : DEFAULT_DEMO_STATION_ID;
 
       const rawTier =
         body?.tier === undefined || body?.tier === null || body?.tier === ""
@@ -225,6 +326,60 @@ serve(async (req) => {
       }
 
       const preset = SIMULATED_TIERS[rawTier];
+      const escalation = await resolveAlertEscalation(supabaseAdmin, {
+        schoolId: targetSchoolId,
+        stationId: demoStationId,
+        tier: rawTier,
+      });
+
+      if (!escalation.requiresVerification) {
+        const nowIso = new Date().toISOString();
+        const { data: insertedAlert, error: insertAlertError } =
+          await supabaseAdmin
+            .from("flood_alerts")
+            .insert({
+              school_id: targetSchoolId,
+              status: "broadcast",
+              tier: rawTier,
+              station_id: demoStationId,
+              station_name: "Batu Kawa (Simulated)",
+              water_level_m: preset.water_level_m,
+              threshold_m: preset.threshold_m,
+              message: "SIMULATED TEST: Manual demo trigger from Arus-SAMS.",
+              verified_by: escalation.carriedVerifiedBy ?? caller.id,
+              verified_at: nowIso,
+            })
+            .select(
+              "id, school_id, status, tier, station_id, station_name, water_level_m, threshold_m, message, created_at"
+            )
+            .single();
+
+        if (insertAlertError) throw insertAlertError;
+
+        const { sent_count, failed_count } =
+          await broadcastAlertToOptedInStaff({
+            supabaseAdmin,
+            botToken,
+            alert: insertedAlert,
+            note: "",
+          });
+
+        return jsonResponse(
+          {
+            ok: true,
+            action: "simulate",
+            alert_id: insertedAlert.id,
+            station_id: demoStationId,
+            status: "broadcast",
+            auto_broadcast: true,
+            escalation_reason: escalation.reason,
+            sent_count,
+            failed_count,
+            notified_count: 0,
+          },
+          200
+        );
+      }
 
       const { data: insertedAlert, error: insertAlertError } =
         await supabaseAdmin
@@ -233,7 +388,7 @@ serve(async (req) => {
             school_id: targetSchoolId,
             status: "pending_verification",
             tier: rawTier,
-            station_id: "TEST-DEMO",
+            station_id: demoStationId,
             station_name: "Batu Kawa (Simulated)",
             water_level_m: preset.water_level_m,
             threshold_m: preset.threshold_m,
@@ -258,6 +413,10 @@ serve(async (req) => {
           ok: true,
           action: "simulate",
           alert_id: insertedAlert.id,
+          station_id: demoStationId,
+          status: "pending_verification",
+          auto_broadcast: false,
+          escalation_reason: escalation.reason,
           notified_count: notifiedCount,
           failed_count: failedCount,
         },

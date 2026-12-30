@@ -13,8 +13,172 @@ export const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const MAX_CALLBACK_DATA_BYTES = 64;
+export const ACTIVE_FLOOD_WINDOW_HOURS = 12;
 
 const UTF8_ENCODER = new TextEncoder();
+
+export type EscalationHistoryRow = {
+  id?: string | null;
+  tier: string | null;
+  status: string | null;
+  verified_by?: string | null;
+  created_at?: string | null;
+  verified_at?: string | null;
+};
+
+export type EscalationDecision = {
+  requiresVerification: boolean;
+  reason:
+    | "alert_informational"
+    | "warning_requires_verification"
+    | "danger_carried_from_confirmed_warning"
+    | "danger_requires_verification";
+  carriedVerifiedBy?: string | null;
+};
+
+/**
+ * Evaluates 3-tier verification escalation rules for a school + station:
+ * - alert: informational only (no verification, no inline buttons)
+ * - warning: requires verification (pending_verification + inline buttons)
+ * - danger: auto-broadcasts only if a warning was already confirmed (broadcast)
+ *   and not subsequently dismissed/cleared within the active flood window.
+ */
+export function evaluateEscalationPolicy(
+  tier: string,
+  recentHistory: EscalationHistoryRow[],
+  options: {
+    currentAlertId?: string | null;
+    nowMs?: number;
+    windowHours?: number;
+  } = {}
+): EscalationDecision {
+  const normalizedTier = String(tier ?? "").toLowerCase().trim();
+
+  if (normalizedTier === "alert") {
+    return { requiresVerification: false, reason: "alert_informational" };
+  }
+
+  if (normalizedTier === "warning") {
+    return {
+      requiresVerification: true,
+      reason: "warning_requires_verification",
+    };
+  }
+
+  if (normalizedTier !== "danger") {
+    return {
+      requiresVerification: true,
+      reason: "danger_requires_verification",
+    };
+  }
+
+  const nowMs = options.nowMs ?? Date.now();
+  const windowHours = options.windowHours ?? ACTIVE_FLOOD_WINDOW_HOURS;
+  const cutoffMs = nowMs - windowHours * 60 * 60 * 1000;
+
+  const relevant = (recentHistory ?? [])
+    .filter((row) => {
+      if (!row) return false;
+      if (options.currentAlertId && row.id === options.currentAlertId) {
+        return false;
+      }
+      if (!row.created_at) return true;
+      const ms = new Date(row.created_at).getTime();
+      return Number.isNaN(ms) ? false : ms >= cutoffMs;
+    })
+    .sort((a, b) => {
+      const aMs = a.created_at ? new Date(a.created_at).getTime() : 0;
+      const bMs = b.created_at ? new Date(b.created_at).getTime() : 0;
+      return bMs - aMs;
+    });
+
+  for (const row of relevant) {
+    const rowTier = String(row.tier ?? "").toLowerCase().trim();
+    const rowStatus = String(row.status ?? "").toLowerCase().trim();
+
+    if (
+      rowStatus === "dismissed" ||
+      rowStatus === "cleared" ||
+      rowStatus === "resolved" ||
+      rowTier === "normal"
+    ) {
+      return {
+        requiresVerification: true,
+        reason: "danger_requires_verification",
+      };
+    }
+
+    if (rowTier === "warning" && rowStatus === "broadcast") {
+      return {
+        requiresVerification: false,
+        reason: "danger_carried_from_confirmed_warning",
+        carriedVerifiedBy: row.verified_by ?? null,
+      };
+    }
+  }
+
+  return {
+    requiresVerification: true,
+    reason: "danger_requires_verification",
+  };
+}
+
+/** Loads recent flood_alerts history for (school_id, station_id) and evaluates escalation policy. */
+export async function resolveAlertEscalation(
+  supabaseAdmin: any,
+  params: {
+    schoolId: string;
+    stationId?: string | null;
+    tier: string;
+    currentAlertId?: string | null;
+    windowHours?: number;
+  }
+): Promise<EscalationDecision> {
+  const normalizedTier = String(params.tier ?? "").toLowerCase().trim();
+  if (normalizedTier === "alert" || normalizedTier === "warning") {
+    return evaluateEscalationPolicy(normalizedTier, []);
+  }
+
+  if (!params.stationId) {
+    return {
+      requiresVerification: true,
+      reason: "danger_requires_verification",
+    };
+  }
+
+  const windowHours = params.windowHours ?? ACTIVE_FLOOD_WINDOW_HOURS;
+  const cutoffIso = new Date(
+    Date.now() - windowHours * 60 * 60 * 1000
+  ).toISOString();
+
+  try {
+    const { data, error } = await supabaseAdmin
+      .from("flood_alerts")
+      .select("id, tier, status, verified_by, created_at, verified_at")
+      .eq("school_id", params.schoolId)
+      .eq("station_id", params.stationId)
+      .gte("created_at", cutoffIso)
+      .order("created_at", { ascending: false })
+      .limit(20);
+
+    if (error || !Array.isArray(data)) {
+      return {
+        requiresVerification: true,
+        reason: "danger_requires_verification",
+      };
+    }
+
+    return evaluateEscalationPolicy(normalizedTier, data, {
+      currentAlertId: params.currentAlertId,
+      windowHours,
+    });
+  } catch {
+    return {
+      requiresVerification: true,
+      reason: "danger_requires_verification",
+    };
+  }
+}
 
 export type TelegramInlineKeyboardMarkup = {
   inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
@@ -320,64 +484,17 @@ export async function notifyHeadmastersForPendingAlert(
   return { notifiedCount, failedCount };
 }
 
-export type ExecuteFloodAlertResult =
-  | { ok: true; status: "dismissed" }
-  | { ok: true; status: "broadcast"; sent_count: number; failed_count: number }
-  | { ok: false; status: 409 | 500; alreadyHandled?: boolean; error: string };
-
 /**
- * Executes a verified broadcast or dismiss action atomically against pending_verification.
- * Broadcast messages never include inline verification buttons.
+ * Renders and broadcasts an alert to opted-in staff without inline verification buttons,
+ * logging one row per recipient into public.alert_deliveries.
  */
-export async function executeFloodAlertAction(params: {
+export async function broadcastAlertToOptedInStaff(params: {
   supabaseAdmin: any;
   botToken: string;
   alert: FloodAlertRow;
-  caller: FloodAlertCaller;
-  action: "broadcast" | "dismiss";
   note?: string;
-  onClaimed?: () => Promise<void> | void;
-}): Promise<ExecuteFloodAlertResult> {
-  const { supabaseAdmin, botToken, alert, caller, action, note, onClaimed } =
-    params;
-  const nowIso = new Date().toISOString();
-
-  if (action === "dismiss") {
-    const { data: updatedRows, error: dismissError } = await supabaseAdmin
-      .from("flood_alerts")
-      .update({
-        status: "dismissed",
-        verified_by: caller.id,
-        verified_at: nowIso,
-      })
-      .eq("id", alert.id)
-      .eq("status", "pending_verification")
-      .select("id");
-
-    if (dismissError) {
-      return { ok: false, status: 500, error: dismissError.message };
-    }
-    if (!updatedRows || updatedRows.length === 0) {
-      return {
-        ok: false,
-        status: 409,
-        alreadyHandled: true,
-        error: "Flood alert was already processed.",
-      };
-    }
-
-    await onClaimed?.();
-    return { ok: true, status: "dismissed" };
-  }
-
-  if (!botToken) {
-    return {
-      ok: false,
-      status: 500,
-      error: "TELEGRAM_BOT_TOKEN is not configured.",
-    };
-  }
-
+}): Promise<{ sent_count: number; failed_count: number }> {
+  const { supabaseAdmin, botToken, alert, note } = params;
   const normalizedTier = String(alert.tier ?? "alert").toLowerCase().trim();
 
   const [{ data: schoolRow }, { data: recipients, error: recipientsError }, template] =
@@ -399,35 +516,7 @@ export async function executeFloodAlertAction(params: {
       ]),
     ]);
 
-  if (recipientsError) {
-    return { ok: false, status: 500, error: recipientsError.message };
-  }
-
-  // Atomically claim the pending alert before sending to prevent duplicate broadcasts
-  const { data: claimedRows, error: claimError } = await supabaseAdmin
-    .from("flood_alerts")
-    .update({
-      status: "broadcast",
-      verified_by: caller.id,
-      verified_at: nowIso,
-    })
-    .eq("id", alert.id)
-    .eq("status", "pending_verification")
-    .select("id");
-
-  if (claimError) {
-    return { ok: false, status: 500, error: claimError.message };
-  }
-  if (!claimedRows || claimedRows.length === 0) {
-    return {
-      ok: false,
-      status: 409,
-      alreadyHandled: true,
-      error: "Flood alert was already processed.",
-    };
-  }
-
-  await onClaimed?.();
+  if (recipientsError) throw recipientsError;
 
   const text = renderNotificationTemplate(template.message_body, {
     tier: normalizedTier,
@@ -484,10 +573,122 @@ export async function executeFloodAlertAction(params: {
     }
   }
 
-  return {
-    ok: true,
-    status: "broadcast",
-    sent_count: sentCount,
-    failed_count: failedCount,
-  };
+  return { sent_count: sentCount, failed_count: failedCount };
+}
+
+export type ExecuteFloodAlertResult =
+  | { ok: true; status: "dismissed" }
+  | { ok: true; status: "broadcast"; sent_count: number; failed_count: number }
+  | { ok: false; status: 409 | 500; alreadyHandled?: boolean; error: string };
+
+/**
+ * Executes a verified broadcast or dismiss action atomically against pending_verification.
+ * Broadcast messages never include inline verification buttons.
+ */
+export async function executeFloodAlertAction(params: {
+  supabaseAdmin: any;
+  botToken: string;
+  alert: FloodAlertRow;
+  caller: FloodAlertCaller | null;
+  verifiedBy?: string | null;
+  action: "broadcast" | "dismiss";
+  note?: string;
+  onClaimed?: () => Promise<void> | void;
+}): Promise<ExecuteFloodAlertResult> {
+  const {
+    supabaseAdmin,
+    botToken,
+    alert,
+    caller,
+    verifiedBy,
+    action,
+    note,
+    onClaimed,
+  } = params;
+  const nowIso = new Date().toISOString();
+  const resolvedVerifiedBy = verifiedBy ?? caller?.id ?? null;
+
+  if (action === "dismiss") {
+    const { data: updatedRows, error: dismissError } = await supabaseAdmin
+      .from("flood_alerts")
+      .update({
+        status: "dismissed",
+        verified_by: resolvedVerifiedBy,
+        verified_at: nowIso,
+      })
+      .eq("id", alert.id)
+      .eq("status", "pending_verification")
+      .select("id");
+
+    if (dismissError) {
+      return { ok: false, status: 500, error: dismissError.message };
+    }
+    if (!updatedRows || updatedRows.length === 0) {
+      return {
+        ok: false,
+        status: 409,
+        alreadyHandled: true,
+        error: "Flood alert was already processed.",
+      };
+    }
+
+    await onClaimed?.();
+    return { ok: true, status: "dismissed" };
+  }
+
+  if (!botToken) {
+    return {
+      ok: false,
+      status: 500,
+      error: "TELEGRAM_BOT_TOKEN is not configured.",
+    };
+  }
+
+  // Atomically claim the pending alert before sending to prevent duplicate broadcasts
+  const { data: claimedRows, error: claimError } = await supabaseAdmin
+    .from("flood_alerts")
+    .update({
+      status: "broadcast",
+      verified_by: resolvedVerifiedBy,
+      verified_at: nowIso,
+    })
+    .eq("id", alert.id)
+    .eq("status", "pending_verification")
+    .select("id");
+
+  if (claimError) {
+    return { ok: false, status: 500, error: claimError.message };
+  }
+  if (!claimedRows || claimedRows.length === 0) {
+    return {
+      ok: false,
+      status: 409,
+      alreadyHandled: true,
+      error: "Flood alert was already processed.",
+    };
+  }
+
+  await onClaimed?.();
+
+  try {
+    const { sent_count, failed_count } = await broadcastAlertToOptedInStaff({
+      supabaseAdmin,
+      botToken,
+      alert,
+      note,
+    });
+
+    return {
+      ok: true,
+      status: "broadcast",
+      sent_count,
+      failed_count,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      status: 500,
+      error: err?.message || "Failed to broadcast flood alert.",
+    };
+  }
 }

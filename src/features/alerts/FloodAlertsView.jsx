@@ -12,7 +12,11 @@ import {
   ClockIcon,
   XMarkIcon,
   BeakerIcon,
+  ArrowTrendingUpIcon,
+  ArrowUturnLeftIcon,
 } from "@heroicons/react/24/outline";
+
+const DEMO_STATION_ID = "SIM-BATU-KAWA";
 
 async function extractFunctionError(error, fallbackMessage) {
   let message = error?.message || fallbackMessage;
@@ -100,6 +104,8 @@ export default function FloodAlertsView({
   const [processingAlertId, setProcessingAlertId] = useState(null);
   const [simulateTier, setSimulateTier] = useState("danger");
   const [simulating, setSimulating] = useState(false);
+  const [resettingDemo, setResettingDemo] = useState(false);
+  const [demoEscalation, setDemoEscalation] = useState(null);
   const [actionError, setActionError] = useState("");
   const [actionFeedback, setActionFeedback] = useState("");
 
@@ -190,8 +196,10 @@ export default function FloodAlertsView({
     return () => window.clearTimeout(timer);
   }, [actionFeedback]);
 
-  const handleSimulateAlert = async () => {
-    if (simulating || !schoolId) return;
+  const handleSimulateAlert = async (tierOverride) => {
+    const activeTier =
+      typeof tierOverride === "string" ? tierOverride : simulateTier;
+    if (simulating || !schoolId) return null;
 
     setSimulating(true);
     setActionError("");
@@ -204,7 +212,8 @@ export default function FloodAlertsView({
           body: {
             action: "simulate",
             school_id: schoolId,
-            tier: simulateTier,
+            station_id: DEMO_STATION_ID,
+            tier: activeTier,
           },
         }
       );
@@ -215,24 +224,110 @@ export default function FloodAlertsView({
           data?.error || "Failed to simulate test flood alert."
         );
         setActionError(message);
-        return;
+        return null;
       }
 
-      const notified = data.notified_count ?? 0;
-      const failed = data.failed_count ?? 0;
-      const hmLabel = notified === 1 ? "headmaster" : "headmasters";
-      const failedSuffix = failed > 0 ? ` (${failed} failed)` : "";
+      if (data.auto_broadcast) {
+        const sent = data.sent_count ?? 0;
+        const failed = data.failed_count ?? 0;
+        const failedSuffix = failed > 0 ? ` (${failed} failed)` : "";
+        setActionFeedback(
+          `Simulated ${activeTier.toUpperCase()} alert auto-broadcast (${sent} sent${failedSuffix}) — no verification required.`
+        );
+      } else {
+        const notified = data.notified_count ?? 0;
+        const failed = data.failed_count ?? 0;
+        const hmLabel = notified === 1 ? "headmaster" : "headmasters";
+        const failedSuffix = failed > 0 ? ` (${failed} failed)` : "";
 
-      setActionFeedback(
-        `Simulated ${simulateTier.toUpperCase()} alert created. Telegram ping sent to ${notified} ${hmLabel}${failedSuffix}.`
-      );
+        setActionFeedback(
+          `Simulated ${activeTier.toUpperCase()} alert created. Telegram ping sent to ${notified} ${hmLabel}${failedSuffix}.`
+        );
+      }
       await refreshAlerts();
+      return data;
     } catch (err) {
       setActionError(err?.message || "Failed to simulate test flood alert.");
+      return null;
     } finally {
       setSimulating(false);
     }
   };
+
+  const handleStartEscalationDemo = async () => {
+    const data = await handleSimulateAlert("warning");
+    if (!data?.alert_id) return;
+    setDemoEscalation({
+      warningAlertId: data.alert_id,
+      stationId: data.station_id || DEMO_STATION_ID,
+      dangerTriggered: false,
+      dangerAutoBroadcast: false,
+    });
+  };
+
+  const handleTriggerEscalatedDanger = async () => {
+    const data = await handleSimulateAlert("danger");
+    if (!data?.alert_id) return;
+    setDemoEscalation((prev) =>
+      prev
+        ? {
+            ...prev,
+            dangerTriggered: true,
+            dangerAutoBroadcast: Boolean(data.auto_broadcast),
+          }
+        : null
+    );
+  };
+
+  const handleResetDemo = async () => {
+    if (resettingDemo || !schoolId) return;
+
+    setResettingDemo(true);
+    setActionError("");
+    setActionFeedback("");
+
+    try {
+      const { data, error } = await supabase.functions.invoke(
+        "dispatch-flood-alert",
+        {
+          body: {
+            action: "reset_demo",
+            school_id: schoolId,
+            station_id: DEMO_STATION_ID,
+          },
+        }
+      );
+
+      if (error || !data?.ok) {
+        const message = await extractFunctionError(
+          error,
+          data?.error || "Failed to reset simulated demo alerts."
+        );
+        setActionError(message);
+        return;
+      }
+
+      setDemoEscalation(null);
+      const count = data.reset_count ?? 0;
+      setActionFeedback(
+        `Demo reset complete (${count} simulated alert${count === 1 ? "" : "s"} cleared).`
+      );
+      await refreshAlerts();
+    } catch (err) {
+      setActionError(
+        err?.message || "Failed to reset simulated demo alerts."
+      );
+    } finally {
+      setResettingDemo(false);
+    }
+  };
+
+  const demoWarningStatus = demoEscalation
+    ? pendingAlerts.some((a) => a.id === demoEscalation.warningAlertId)
+      ? "pending_verification"
+      : historyAlerts.find((a) => a.id === demoEscalation.warningAlertId)
+          ?.status ?? "pending_verification"
+    : null;
 
   const handleDispatchAlert = async (alert, action) => {
     if (processingAlertId) return;
@@ -340,7 +435,7 @@ export default function FloodAlertsView({
                   aria-label="Simulated alert tier"
                   value={simulateTier}
                   onChange={(e) => setSimulateTier(e.target.value)}
-                  disabled={simulating}
+                  disabled={simulating || resettingDemo}
                   className="h-10 px-3 rounded-xl border border-slate-300 bg-white text-sm font-semibold text-slate-700 shadow-xs whitespace-nowrap focus:ring-2 focus:ring-teal-500/30 focus:border-teal-600 outline-none disabled:opacity-50 cursor-pointer"
                 >
                   <option value="alert">Alert</option>
@@ -349,8 +444,8 @@ export default function FloodAlertsView({
                 </select>
                 <button
                   type="button"
-                  disabled={simulating}
-                  onClick={handleSimulateAlert}
+                  disabled={simulating || resettingDemo}
+                  onClick={() => handleSimulateAlert()}
                   className="h-10 px-3.5 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 hover:border-amber-400 text-amber-900 text-sm font-semibold shadow-xs inline-flex items-center justify-center gap-2 whitespace-nowrap transition-all duration-200 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus:ring-2 focus:ring-offset-1 focus:ring-amber-400"
                 >
                   {simulating ? (
@@ -359,6 +454,28 @@ export default function FloodAlertsView({
                     <BeakerIcon className="w-4 h-4 shrink-0" />
                   )}
                   {simulating ? "Simulating..." : "Simulate Test Alert"}
+                </button>
+                <button
+                  type="button"
+                  disabled={simulating || resettingDemo}
+                  onClick={handleStartEscalationDemo}
+                  className="h-10 px-3.5 rounded-xl border border-teal-300 bg-teal-50 hover:bg-teal-100 hover:border-teal-400 text-teal-900 text-sm font-semibold shadow-xs inline-flex items-center justify-center gap-2 whitespace-nowrap transition-all duration-200 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus:ring-2 focus:ring-offset-1 focus:ring-teal-500"
+                >
+                  <ArrowTrendingUpIcon className="w-4 h-4 shrink-0" />
+                  Simulate Escalation (Warning → Danger)
+                </button>
+                <button
+                  type="button"
+                  disabled={simulating || resettingDemo}
+                  onClick={handleResetDemo}
+                  className="h-10 px-3.5 rounded-xl border border-slate-300 bg-white hover:bg-red-50 hover:border-red-300 text-slate-700 hover:text-red-700 text-sm font-semibold shadow-xs inline-flex items-center justify-center gap-2 whitespace-nowrap transition-all duration-200 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus:ring-2 focus:ring-offset-1 focus:ring-red-400"
+                >
+                  {resettingDemo ? (
+                    <ArrowPathIcon className="w-4 h-4 animate-spin shrink-0" />
+                  ) : (
+                    <ArrowUturnLeftIcon className="w-4 h-4 shrink-0" />
+                  )}
+                  {resettingDemo ? "Resetting..." : "Reset Demo"}
                 </button>
               </>
             )}
@@ -377,6 +494,87 @@ export default function FloodAlertsView({
           </div>
         </div>
       </Card>
+
+      {/* LIVE ESCALATION DEMO STEP BANNER */}
+      {canVerifyAlerts && demoEscalation && (
+        <div
+          className={`flex flex-col md:flex-row md:items-center justify-between gap-3 p-4 rounded-xl border text-sm ${
+            demoEscalation.dangerTriggered
+              ? "bg-emerald-50 border-emerald-200 text-emerald-900"
+              : demoWarningStatus === "broadcast"
+              ? "bg-teal-50 border-teal-200 text-teal-900"
+              : demoWarningStatus === "dismissed"
+              ? "bg-amber-50 border-amber-200 text-amber-900"
+              : "bg-sky-50 border-sky-200 text-sky-900"
+          }`}
+        >
+          <div className="space-y-1 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge
+                variant={
+                  demoEscalation.dangerTriggered
+                    ? "active"
+                    : demoWarningStatus === "broadcast"
+                    ? "brand"
+                    : demoWarningStatus === "dismissed"
+                    ? "warning"
+                    : "alert"
+                }
+              >
+                {demoEscalation.dangerTriggered
+                  ? "Demo Complete"
+                  : demoWarningStatus === "broadcast"
+                  ? "Step 2/2"
+                  : "Step 1/2"}
+              </Badge>
+              <span className="font-mono text-xs font-semibold opacity-80">
+                Station: {demoEscalation.stationId}
+              </span>
+            </div>
+            <p className="font-medium leading-snug">
+              {demoEscalation.dangerTriggered
+                ? demoEscalation.dangerAutoBroadcast
+                  ? "Danger escalated and auto-broadcast directly to staff without re-verification."
+                  : "Danger required verification because the prior warning was not confirmed."
+                : demoWarningStatus === "broadcast"
+                ? "Warning confirmed! Click Trigger Escalated Danger to watch Danger auto-broadcast without re-verification."
+                : demoWarningStatus === "dismissed"
+                ? "Warning was dismissed — clicking Trigger Escalated Danger now will require verification."
+                : "Step 1/2: Warning sent to Telegram — tap Confirm & Broadcast, then trigger Danger."}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {!demoEscalation.dangerTriggered && (
+              <button
+                type="button"
+                disabled={
+                  simulating ||
+                  resettingDemo ||
+                  demoWarningStatus === "pending_verification"
+                }
+                onClick={handleTriggerEscalatedDanger}
+                className="h-10 px-3.5 rounded-xl border border-red-300 bg-red-600 hover:bg-red-700 text-white text-sm font-semibold shadow-xs inline-flex items-center justify-center gap-2 whitespace-nowrap transition-all duration-200 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {simulating ? (
+                  <ArrowPathIcon className="w-4 h-4 animate-spin shrink-0" />
+                ) : (
+                  <ArrowTrendingUpIcon className="w-4 h-4 shrink-0" />
+                )}
+                Trigger Escalated Danger
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setDemoEscalation(null)}
+              aria-label="Close demo banner"
+              className="p-1.5 rounded-lg opacity-60 hover:opacity-100 cursor-pointer"
+            >
+              <XMarkIcon className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* STATUS BANNERS */}
       {loadError && (
