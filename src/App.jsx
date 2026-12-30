@@ -30,6 +30,7 @@ import SchoolProfile from "./components/SchoolProfile";
 // Telemetry (iHYDRO)
 import EvacuationTracker from "./features/telemetry/EvacuationTracker";
 import FloodAlertsView from "./features/alerts/FloodAlertsView";
+import { getHighestSeverityAlert } from "./features/alerts/floodAlertHelpers";
 
 // --- 4. LEGACY COMPONENTS & PAGES ---
 // Asset Management
@@ -41,26 +42,6 @@ import WebAudit from "./pages/WebAudit";
 
 // Utilities
 import LocationManager from "./pages/LocationManager";
-
-const TIER_SEVERITY = { danger: 3, warning: 2, alert: 1 };
-
-function getHighestSeverityAlert(alerts) {
-  if (!alerts || alerts.length === 0) return null;
-  return alerts.reduce((best, current) => {
-    const bestRank = TIER_SEVERITY[String(best?.tier || "").toLowerCase()] || 0;
-    const currRank =
-      TIER_SEVERITY[String(current?.tier || "").toLowerCase()] || 0;
-    if (currRank > bestRank) return current;
-    if (currRank === bestRank) {
-      const bestTime = best?.created_at ? new Date(best.created_at).getTime() : 0;
-      const currTime = current?.created_at
-        ? new Date(current.created_at).getTime()
-        : 0;
-      return currTime > bestTime ? current : best;
-    }
-    return best;
-  }, alerts[0]);
-}
 
 async function queryPendingFloodAlerts(schoolId) {
   if (!schoolId) return [];

@@ -6,7 +6,9 @@ import {
   ensureEvacuationPlanForAlert,
   evaluateCallbackGuard,
   evaluateEscalationPolicy,
+  executeFloodAlertAction,
   isValidWebhookSecret,
+  notifyHeadmastersForPendingAlert,
   parseFloodAlertCallbackData,
   resolveAlertEscalation,
   shouldTriggerEvacuationPlan,
@@ -330,4 +332,555 @@ test('ensureEvacuationPlanForAlert is eligible only for warning/danger and idemp
   assert.equal(errRes.eligible, true)
   assert.equal(errRes.triggered, false)
   assert.equal(errRes.error, 'rpc failed')
+})
+
+test('ensureEvacuationPlanForAlert handles count errors, access denied, thrown RPCs, non-array RPC data, and blank tiers', async () => {
+  // Invalid / blank tiers are ineligible
+  for (const tier of ['', null, undefined]) {
+    let called = false
+    const res = await ensureEvacuationPlanForAlert(
+      {
+        from: () => {
+          called = true
+          return {}
+        },
+        rpc: async () => {
+          called = true
+          return {}
+        },
+      },
+      { id: 'x-1', school_id: 'school-A', tier: tier as any }
+    )
+    assert.deepEqual(res, {
+      eligible: false,
+      triggered: false,
+      already_active: false,
+      order_count: 0,
+      error: null,
+    })
+    assert.equal(called, false)
+  }
+
+  // Active-count query error short-circuits before RPC
+  let rpcCalledOnCountErr = false
+  const countErrRes = await ensureEvacuationPlanForAlert(
+    {
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            in: async () => ({ count: null, error: { message: 'count query failed' } }),
+          }),
+        }),
+      }),
+      rpc: async () => {
+        rpcCalledOnCountErr = true
+        return { data: [], error: null }
+      },
+    },
+    { id: 'w-err', school_id: 'school-A', tier: 'warning' }
+  )
+  assert.equal(rpcCalledOnCountErr, false)
+  assert.deepEqual(countErrRes, {
+    eligible: true,
+    triggered: false,
+    already_active: false,
+    order_count: 0,
+    error: 'count query failed',
+  })
+
+  // Exact service_role Access Denied RPC error returns gracefully without throwing
+  const accessDeniedMsg =
+    'Access Denied: Only a Headmaster, Superadmin, or Asset Teacher can trigger the evacuation plan for this school.'
+  const deniedRes = await ensureEvacuationPlanForAlert(
+    {
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            in: async () => ({ count: 0, error: null }),
+          }),
+        }),
+      }),
+      rpc: async () => ({ data: null, error: { message: accessDeniedMsg } }),
+    },
+    { id: 'd-denied', school_id: 'school-A', tier: 'danger' }
+  )
+  assert.deepEqual(deniedRes, {
+    eligible: true,
+    triggered: false,
+    already_active: false,
+    order_count: 0,
+    error: accessDeniedMsg,
+  })
+
+  // Thrown runtime exception inside RPC is caught and surfaced in error
+  const thrownRes = await ensureEvacuationPlanForAlert(
+    {
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            in: async () => ({ count: 0, error: null }),
+          }),
+        }),
+      }),
+      rpc: async () => {
+        throw new Error('network timeout')
+      },
+    },
+    { id: 'd-throw', school_id: 'school-A', tier: 'danger' }
+  )
+  assert.equal(thrownRes.eligible, true)
+  assert.equal(thrownRes.triggered, false)
+  assert.equal(thrownRes.error, 'network timeout')
+
+  // Non-array RPC response triggers follow-up count query for order_count
+  let countCalls = 0
+  const nullDataRes = await ensureEvacuationPlanForAlert(
+    {
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            in: async () => {
+              countCalls += 1
+              return { count: countCalls === 1 ? 0 : 7, error: null }
+            },
+          }),
+        }),
+      }),
+      rpc: async () => ({ data: null, error: null }),
+    },
+    { id: 'w-null', school_id: 'school-A', tier: 'warning' }
+  )
+  assert.equal(countCalls, 2)
+  assert.deepEqual(nullDataRes, {
+    eligible: true,
+    triggered: true,
+    already_active: false,
+    order_count: 7,
+    error: null,
+  })
+})
+
+test('executeFloodAlertAction handles dismiss, missing botToken, duplicate claim races, and broadcast retries', async () => {
+  const alert = {
+    id: SAMPLE_UUID,
+    school_id: 'school-A',
+    status: 'pending_verification',
+    tier: 'warning',
+    station_id: 'ST-1',
+    station_name: 'Batu Kawa Bridge',
+    water_level_m: 4.2,
+    threshold_m: 4.0,
+    message: 'Rising water.',
+    created_at: '2026-12-30T10:00:00.000Z',
+  }
+  const caller = { id: 'hm-1', role: 'headmaster', school_id: 'school-A', full_name: 'Headmaster' }
+
+  const originalFetch = globalThis.fetch
+  try {
+    // 1. Dismiss happy path (0 Telegram calls, 0 RPC calls, calls onClaimed)
+    let fetchCalls = 0
+    let rpcCalls = 0
+    let claimedCalled = false
+    globalThis.fetch = (async () => {
+      fetchCalls += 1
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }) as typeof fetch
+
+    const dismissOk = await executeFloodAlertAction({
+      supabaseAdmin: {
+        from: () => ({
+          update: () => ({
+            eq: () => ({
+              eq: () => ({
+                select: async () => ({ data: [{ id: alert.id }], error: null }),
+              }),
+            }),
+          }),
+        }),
+        rpc: async () => {
+          rpcCalls += 1
+          return { data: [], error: null }
+        },
+      },
+      botToken: 'bot-token',
+      alert,
+      caller,
+      action: 'dismiss',
+      onClaimed: () => {
+        claimedCalled = true
+      },
+    })
+    assert.deepEqual(dismissOk, { ok: true, status: 'dismissed' })
+    assert.equal(claimedCalled, true)
+    assert.equal(fetchCalls, 0)
+    assert.equal(rpcCalls, 0)
+
+    // 2. Duplicate callback race on dismiss returns 409 alreadyHandled without calling onClaimed
+    claimedCalled = false
+    const dismissRace = await executeFloodAlertAction({
+      supabaseAdmin: {
+        from: () => ({
+          update: () => ({
+            eq: () => ({
+              eq: () => ({
+                select: async () => ({ data: [], error: null }),
+              }),
+            }),
+          }),
+        }),
+      },
+      botToken: 'bot-token',
+      alert,
+      caller,
+      action: 'dismiss',
+      onClaimed: () => {
+        claimedCalled = true
+      },
+    })
+    assert.equal(dismissRace.ok, false)
+    assert.equal(!dismissRace.ok && dismissRace.status, 409)
+    assert.equal(!dismissRace.ok && dismissRace.alreadyHandled, true)
+    assert.equal(claimedCalled, false)
+
+    // 3. Broadcast with missing botToken fails before claiming
+    let updateCalled = false
+    const noTokenRes = await executeFloodAlertAction({
+      supabaseAdmin: {
+        from: () => ({
+          update: () => {
+            updateCalled = true
+            return {}
+          },
+        }),
+      },
+      botToken: '',
+      alert,
+      caller,
+      action: 'broadcast',
+    })
+    assert.equal(noTokenRes.ok, false)
+    assert.equal(!noTokenRes.ok && noTokenRes.status, 500)
+    assert.equal(updateCalled, false)
+
+    // 4. Duplicate callback race on broadcast returns 409 alreadyHandled with 0 Telegram/RPC calls
+    fetchCalls = 0
+    rpcCalls = 0
+    claimedCalled = false
+    const broadcastRace = await executeFloodAlertAction({
+      supabaseAdmin: {
+        from: () => ({
+          update: () => ({
+            eq: () => ({
+              eq: () => ({
+                select: async () => ({ data: [], error: null }),
+              }),
+            }),
+          }),
+        }),
+        rpc: async () => {
+          rpcCalls += 1
+          return { data: [], error: null }
+        },
+      },
+      botToken: 'bot-token',
+      alert,
+      caller,
+      action: 'broadcast',
+      onClaimed: () => {
+        claimedCalled = true
+      },
+    })
+    assert.equal(broadcastRace.ok, false)
+    assert.equal(!broadcastRace.ok && broadcastRace.status, 409)
+    assert.equal(!broadcastRace.ok && broadcastRace.alreadyHandled, true)
+    assert.equal(claimedCalled, false)
+    assert.equal(fetchCalls, 0)
+    assert.equal(rpcCalls, 0)
+
+    // 5. Full broadcast: onClaimed runs BEFORE fetch, omits reply_markup, handles partial failure + PGRST204 retry
+    const events: string[] = []
+    const sentPayloads: any[] = []
+    const deliveryInserts: any[] = []
+    let attemptCount = 0
+
+    globalThis.fetch = (async (_url: any, init?: any) => {
+      events.push('fetch')
+      const body = JSON.parse(init?.body ?? '{}')
+      sentPayloads.push(body)
+      if (body.chat_id === '222') {
+        return new Response('Forbidden: bot was blocked', { status: 403 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }) as typeof fetch
+
+    const recipients = [
+      { id: 's-1', full_name: 'Teacher 1', telegram_chat_id: '111' },
+      { id: 's-2', full_name: 'Teacher 2', telegram_chat_id: '222' },
+    ]
+
+    const broadcastOk = await executeFloodAlertAction({
+      supabaseAdmin: {
+        from: (table: string) => {
+          if (table === 'flood_alerts') {
+            return {
+              update: () => ({
+                eq: () => ({
+                  eq: () => ({
+                    select: async () => ({ data: [{ id: alert.id }], error: null }),
+                  }),
+                }),
+              }),
+            }
+          }
+          if (table === 'schools') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  maybeSingle: async () => ({
+                    data: { school_name: 'SK Rantau Panjang' },
+                    error: null,
+                  }),
+                }),
+              }),
+            }
+          }
+          if (table === 'staff') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  eq: () => ({
+                    not: async () => ({ data: recipients, error: null }),
+                  }),
+                }),
+              }),
+            }
+          }
+          if (table === 'notification_template') {
+            return {
+              select: () => ({
+                in: async () => ({ data: [], error: null }),
+              }),
+            }
+          }
+          if (table === 'alert_deliveries') {
+            return {
+              insert: async (row: any) => {
+                attemptCount += 1
+                deliveryInserts.push(row)
+                // Simulate missing telegram_chat_id column on first recipient insert
+                if (attemptCount === 1 && 'telegram_chat_id' in row) {
+                  return { error: { code: 'PGRST204', message: 'column not found' } }
+                }
+                return { error: null }
+              },
+            }
+          }
+          if (table === 'evacuation_orders') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  in: async () => ({ count: 0, error: null }),
+                }),
+              }),
+            }
+          }
+          throw new Error(`Unexpected table: ${table}`)
+        },
+        rpc: async (name: string, args: any) => {
+          assert.equal(name, 'generate_evacuation_plan')
+          assert.deepEqual(args, { p_school_id: 'school-A' })
+          return { data: [{ order_id: 'o-1' }, { order_id: 'o-2' }], error: null }
+        },
+      },
+      botToken: 'bot-token',
+      alert,
+      caller,
+      action: 'broadcast',
+      note: 'Move laptops upstairs.',
+      onClaimed: () => {
+        events.push('claimed')
+      },
+    })
+
+    assert.equal(events[0], 'claimed')
+    assert.equal(events[1], 'fetch')
+    assert.equal(sentPayloads.length, 2)
+    assert.equal('reply_markup' in sentPayloads[0], false)
+    assert.equal('reply_markup' in sentPayloads[1], false)
+    assert.match(sentPayloads[0].text, /Move laptops upstairs\./)
+
+    // First recipient retried without telegram_chat_id; second logged as failed
+    assert.equal(deliveryInserts.length, 3)
+    assert.equal('telegram_chat_id' in deliveryInserts[1], false)
+    assert.equal(deliveryInserts[1].status, 'sent')
+    assert.equal(deliveryInserts[2].status, 'failed')
+    assert.match(deliveryInserts[2].error_message, /blocked/)
+
+    assert.deepEqual(broadcastOk, {
+      ok: true,
+      status: 'broadcast',
+      sent_count: 1,
+      failed_count: 1,
+      evacuation_plan: {
+        eligible: true,
+        triggered: true,
+        already_active: false,
+        order_count: 2,
+        error: null,
+      },
+    })
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('notifyHeadmastersForPendingAlert attaches inline buttons and skips alert_deliveries', async () => {
+  const originalFetch = globalThis.fetch
+  const sentPayloads: any[] = []
+  let deliveryInserts = 0
+
+  try {
+    globalThis.fetch = (async (_url: any, init?: any) => {
+      const body = JSON.parse(init?.body ?? '{}')
+      sentPayloads.push(body)
+      if (body.chat_id === 'hm-fail') {
+        return new Response('Bad Request', { status: 400 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }) as typeof fetch
+
+    const counts = await notifyHeadmastersForPendingAlert(
+      {
+        from: (table: string) => {
+          if (table === 'schools') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  maybeSingle: async () => ({
+                    data: { school_name: 'SK Rantau Panjang' },
+                    error: null,
+                  }),
+                }),
+              }),
+            }
+          }
+          if (table === 'staff') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  eq: () => ({
+                    not: async () => ({
+                      data: [
+                        { id: 'h-1', full_name: 'HM 1', telegram_chat_id: 'hm-ok' },
+                        { id: 'h-2', full_name: 'HM 2', telegram_chat_id: 'hm-fail' },
+                      ],
+                      error: null,
+                    }),
+                  }),
+                }),
+              }),
+            }
+          }
+          if (table === 'notification_template') {
+            return {
+              select: () => ({
+                in: async () => ({ data: [], error: null }),
+              }),
+            }
+          }
+          if (table === 'alert_deliveries') {
+            deliveryInserts += 1
+          }
+          throw new Error(`Unexpected table: ${table}`)
+        },
+      },
+      'bot-token',
+      {
+        id: SAMPLE_UUID,
+        school_id: 'school-A',
+        status: 'pending_verification',
+        tier: 'warning',
+        station_name: 'Batu Kawa Bridge',
+        water_level_m: 4.15,
+        threshold_m: 4.0,
+        message: 'Warning level reached.',
+        created_at: '2026-12-30T10:00:00.000Z',
+      }
+    )
+
+    assert.deepEqual(counts, { notifiedCount: 1, failedCount: 1 })
+    assert.equal(deliveryInserts, 0)
+    assert.equal(sentPayloads.length, 2)
+    assert.equal(sentPayloads[0].reply_markup.inline_keyboard[0][0].callback_data, `fa:b:${SAMPLE_UUID}`)
+    assert.equal(sentPayloads[0].reply_markup.inline_keyboard[0][1].callback_data, `fa:d:${SAMPLE_UUID}`)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('keyboard byte-limit, escalation reset, and resolveAlertEscalation edge cases', async () => {
+  // Oversized alertId throws
+  assert.throws(
+    () => buildHeadmasterVerificationKeyboard('x'.repeat(70)),
+    /exceeds 64 bytes/
+  )
+
+  const nowMs = Date.parse('2026-12-30T10:00:00.000Z')
+  const minsAgo = (m: number) => new Date(nowMs - m * 60_000).toISOString()
+
+  // currentAlertId is excluded from carry-forward check
+  assert.deepEqual(
+    evaluateEscalationPolicy(
+      'danger',
+      [
+        { id: 'curr', tier: 'warning', status: 'broadcast', verified_by: 'hm-1', created_at: minsAgo(1) },
+      ],
+      { nowMs, currentAlertId: 'curr' }
+    ),
+    { requiresVerification: true, reason: 'danger_requires_verification' }
+  )
+
+  // cleared / resolved / normal rows reset carry-forward
+  for (const resetRow of [
+    { id: 'r-1', tier: 'warning', status: 'cleared', created_at: minsAgo(5) },
+    { id: 'r-2', tier: 'danger', status: 'resolved', created_at: minsAgo(5) },
+    { id: 'r-3', tier: 'normal', status: 'broadcast', created_at: minsAgo(5) },
+  ]) {
+    assert.deepEqual(
+      evaluateEscalationPolicy(
+        'danger',
+        [
+          { id: 'w-ok', tier: 'warning', status: 'broadcast', verified_by: 'hm-1', created_at: minsAgo(60) },
+          resetRow,
+        ],
+        { nowMs }
+      ),
+      { requiresVerification: true, reason: 'danger_requires_verification' }
+    )
+  }
+
+  // Missing stationId fails safe without querying DB
+  let queried = false
+  const noStation = await resolveAlertEscalation(
+    {
+      from: () => {
+        queried = true
+        return {}
+      },
+    },
+    { schoolId: 'school-A', stationId: null, tier: 'danger' }
+  )
+  assert.equal(queried, false)
+  assert.equal(noStation.requiresVerification, true)
+
+  // Thrown DB exception fails safe to requiring verification
+  const throwRes = await resolveAlertEscalation(
+    {
+      from: () => {
+        throw new Error('connection reset')
+      },
+    },
+    { schoolId: 'school-A', stationId: 'ST-1', tier: 'danger' }
+  )
+  assert.equal(throwRes.requiresVerification, true)
 })

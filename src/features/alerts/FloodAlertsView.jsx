@@ -4,6 +4,15 @@ import Card from "../../components/ui/Card";
 import Badge from "../../components/ui/Badge";
 import Button from "../../components/ui/Button";
 import {
+  formatEvacuationFeedback,
+  formatMetric,
+  formatSimulateFeedback,
+  getTierBadgeVariant,
+  partitionAlerts,
+  resolveDemoWarningStatus,
+  summarizeDeliveries,
+} from "./floodAlertHelpers";
+import {
   BellAlertIcon,
   PaperAirplaneIcon,
   ArrowPathIcon,
@@ -60,36 +69,10 @@ async function queryDeliverySummaries(broadcastAlertIds) {
       .in("alert_id", broadcastAlertIds);
 
     if (error || !Array.isArray(data)) return {};
-
-    const summary = {};
-    data.forEach((row) => {
-      if (!row?.alert_id) return;
-      if (!summary[row.alert_id]) {
-        summary[row.alert_id] = { sent: 0, failed: 0, total: 0 };
-      }
-      summary[row.alert_id].total += 1;
-      if (row.status === "sent") {
-        summary[row.alert_id].sent += 1;
-      } else if (row.status === "failed") {
-        summary[row.alert_id].failed += 1;
-      }
-    });
-    return summary;
+    return summarizeDeliveries(data);
   } catch {
     return {};
   }
-}
-
-function getTierBadgeVariant(tier) {
-  const normalized = String(tier || "").toLowerCase();
-  if (normalized === "danger") return "danger";
-  if (normalized === "warning") return "warning";
-  return "alert";
-}
-
-function formatMetric(value) {
-  const num = Number(value);
-  return Number.isFinite(num) ? `${num.toFixed(2)}m` : "—";
 }
 
 async function queryActiveEvacuationCount(schoolId) {
@@ -105,24 +88,6 @@ async function queryActiveEvacuationCount(schoolId) {
   } catch {
     return 0;
   }
-}
-
-function formatEvacuationFeedback(plan) {
-  if (!plan || !plan.eligible) return "";
-  if (plan.triggered) {
-    return ` Evacuation list generated (${plan.order_count} task${
-      plan.order_count === 1 ? "" : "s"
-    }).`;
-  }
-  if (plan.already_active) {
-    return ` Evacuation list already active (${plan.order_count} task${
-      plan.order_count === 1 ? "" : "s"
-    }).`;
-  }
-  if (plan.error) {
-    return ` Evacuation list hook warning: ${plan.error}`;
-  }
-  return "";
 }
 
 export default function FloodAlertsView({
@@ -151,13 +116,7 @@ export default function FloodAlertsView({
   );
 
   const applyAlertRows = useCallback(async (rows, isCancelled = () => false) => {
-    const pending = rows.filter((r) => r.status === "pending_verification");
-    const history = rows.filter(
-      (r) => r.status === "broadcast" || r.status === "dismissed"
-    );
-    const broadcastIds = history
-      .filter((r) => r.status === "broadcast")
-      .map((r) => r.id);
+    const { pending, history, broadcastIds } = partitionAlerts(rows);
 
     const summaries = await queryDeliverySummaries(broadcastIds);
     if (isCancelled()) return;
@@ -285,28 +244,14 @@ export default function FloodAlertsView({
         return null;
       }
 
-      if (data.auto_broadcast) {
-        const sent = data.sent_count ?? 0;
-        const failed = data.failed_count ?? 0;
-        const failedSuffix = failed > 0 ? ` (${failed} failed)` : "";
-        if (data.evacuation_plan?.triggered && typeof window !== "undefined") {
-          window.dispatchEvent(new Event("evacuation_generated"));
-        }
-        setActionFeedback(
-          `Simulated ${activeTier.toUpperCase()} alert auto-broadcast (${sent} sent${failedSuffix}) — no verification required.${formatEvacuationFeedback(
-            data.evacuation_plan
-          )}`
-        );
-      } else {
-        const notified = data.notified_count ?? 0;
-        const failed = data.failed_count ?? 0;
-        const hmLabel = notified === 1 ? "headmaster" : "headmasters";
-        const failedSuffix = failed > 0 ? ` (${failed} failed)` : "";
-
-        setActionFeedback(
-          `Simulated ${activeTier.toUpperCase()} alert created. Telegram ping sent to ${notified} ${hmLabel}${failedSuffix}.`
-        );
+      if (
+        data.auto_broadcast &&
+        data.evacuation_plan?.triggered &&
+        typeof window !== "undefined"
+      ) {
+        window.dispatchEvent(new Event("evacuation_generated"));
       }
+      setActionFeedback(formatSimulateFeedback(activeTier, data));
       await refreshAlerts();
       return data;
     } catch (err) {
@@ -385,12 +330,11 @@ export default function FloodAlertsView({
     }
   };
 
-  const demoWarningStatus = demoEscalation
-    ? pendingAlerts.some((a) => a.id === demoEscalation.warningAlertId)
-      ? "pending_verification"
-      : historyAlerts.find((a) => a.id === demoEscalation.warningAlertId)
-          ?.status ?? "pending_verification"
-    : null;
+  const demoWarningStatus = resolveDemoWarningStatus(
+    demoEscalation,
+    pendingAlerts,
+    historyAlerts
+  );
 
   const handleDispatchAlert = async (alert, action) => {
     if (processingAlertId) return;
