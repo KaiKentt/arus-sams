@@ -64,6 +64,11 @@ Deno.serve(async (req) => {
         : null;
     const originalText: string | undefined = cb.message?.text;
 
+    console.log(
+      "[telegram-webhook] callback_query received:",
+      JSON.stringify({ callback_data: callbackData, from_id: fromId })
+    );
+
     const parsed = parseFloodAlertCallbackData(callbackData);
     if (!parsed) {
       await answerTelegramCallbackQuery(BOT_TOKEN, callbackQueryId);
@@ -162,6 +167,38 @@ Deno.serve(async (req) => {
         },
       });
 
+      console.log(
+        "[telegram-webhook] executeFloodAlertAction raw result:",
+        JSON.stringify(result)
+      );
+
+      if (result.ok && result.status === "broadcast") {
+        console.log(
+          "[telegram-webhook] evacuation_plan result:",
+          JSON.stringify({
+            alert_id: alert!.id,
+            school_id: alert!.school_id,
+            tier: alert!.tier,
+            evacuation_plan: result.evacuation_plan,
+          })
+        );
+        if (result.evacuation_plan?.error) {
+          console.error(
+            "[telegram-webhook] generate_evacuation_plan / ensureEvacuationPlanForAlert error:",
+            result.evacuation_plan.error
+          );
+        }
+      } else if (!result.ok && !result.alreadyHandled) {
+        console.error(
+          "[telegram-webhook] executeFloodAlertAction failed:",
+          JSON.stringify({
+            alert_id: alert!.id,
+            status: result.status,
+            error: result.error,
+          })
+        );
+      }
+
       if (!answered) {
         await answerTelegramCallbackQuery(
           BOT_TOKEN,
@@ -190,12 +227,20 @@ Deno.serve(async (req) => {
       if (result.ok && chatId && messageId) {
         const actorName = caller?.full_name || "Headmaster";
         const actedAt = formatMalaysiaTimestamp(new Date().toISOString());
-        const statusLine =
+        let statusLine =
           result.status === "broadcast"
             ? `✅ Broadcasted by ${actorName} (${result.sent_count} sent${
                 result.failed_count > 0 ? `, ${result.failed_count} failed` : ""
               }) — ${actedAt}`
             : `❌ Dismissed by ${actorName} — ${actedAt}`;
+
+        if (result.status === "broadcast" && result.evacuation_plan) {
+          if (result.evacuation_plan.triggered) {
+            statusLine += `\n📋 Evacuation list generated (${result.evacuation_plan.order_count} tasks)`;
+          } else if (result.evacuation_plan.already_active) {
+            statusLine += `\n📋 Evacuation list active (${result.evacuation_plan.order_count} tasks)`;
+          }
+        }
 
         await editTelegramMessage(
           BOT_TOKEN,

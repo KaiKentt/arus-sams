@@ -148,6 +148,8 @@ serve(async (req) => {
             sent_count: result.status === "broadcast" ? result.sent_count : 0,
             failed_count:
               result.status === "broadcast" ? result.failed_count : 0,
+            evacuation_plan:
+              result.status === "broadcast" ? result.evacuation_plan : null,
             notified_count: 0,
           },
           200
@@ -356,7 +358,7 @@ serve(async (req) => {
 
         if (insertAlertError) throw insertAlertError;
 
-        const { sent_count, failed_count } =
+        const { sent_count, failed_count, evacuation_plan } =
           await broadcastAlertToOptedInStaff({
             supabaseAdmin,
             botToken,
@@ -375,6 +377,7 @@ serve(async (req) => {
             escalation_reason: escalation.reason,
             sent_count,
             failed_count,
+            evacuation_plan,
             notified_count: 0,
           },
           200
@@ -489,6 +492,7 @@ serve(async (req) => {
         status: "broadcast",
         sent_count: result.sent_count,
         failed_count: result.failed_count,
+        evacuation_plan: result.evacuation_plan,
       },
       200
     );

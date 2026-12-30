@@ -484,16 +484,127 @@ export async function notifyHeadmastersForPendingAlert(
   return { notifiedCount, failedCount };
 }
 
+export type EvacuationPlanHookResult = {
+  eligible: boolean;
+  triggered: boolean;
+  already_active: boolean;
+  order_count: number;
+  error: string | null;
+};
+
+/** Only verified warning and danger broadcasts trigger automatic evacuation list generation. */
+export function shouldTriggerEvacuationPlan(
+  tier: string | null | undefined
+): boolean {
+  const normalized = String(tier ?? "").toLowerCase().trim();
+  return normalized === "warning" || normalized === "danger";
+}
+
+/**
+ * Idempotent hook that calls generate_evacuation_plan(p_school_id) only when a verified
+ * warning/danger broadcast occurs and no active evacuation wave (pending / in_progress)
+ * already exists for the school.
+ */
+export async function ensureEvacuationPlanForAlert(
+  supabaseAdmin: any,
+  alert: Pick<FloodAlertRow, "id" | "school_id" | "tier">
+): Promise<EvacuationPlanHookResult> {
+  if (!shouldTriggerEvacuationPlan(alert.tier)) {
+    return {
+      eligible: false,
+      triggered: false,
+      already_active: false,
+      order_count: 0,
+      error: null,
+    };
+  }
+
+  try {
+    const { count, error: countError } = await supabaseAdmin
+      .from("evacuation_orders")
+      .select("order_id", { count: "exact", head: true })
+      .eq("school_id", alert.school_id)
+      .in("status", ["pending", "in_progress"]);
+
+    if (countError) {
+      return {
+        eligible: true,
+        triggered: false,
+        already_active: false,
+        order_count: 0,
+        error: countError.message || "Failed to check existing evacuation orders.",
+      };
+    }
+
+    const activeCount = count ?? 0;
+    if (activeCount > 0) {
+      return {
+        eligible: true,
+        triggered: false,
+        already_active: true,
+        order_count: activeCount,
+        error: null,
+      };
+    }
+
+    const { data: rpcData, error: rpcError } = await supabaseAdmin.rpc(
+      "generate_evacuation_plan",
+      { p_school_id: alert.school_id }
+    );
+
+    if (rpcError) {
+      return {
+        eligible: true,
+        triggered: false,
+        already_active: false,
+        order_count: 0,
+        error: rpcError.message || "Failed to generate evacuation plan.",
+      };
+    }
+
+    let orderCount = Array.isArray(rpcData) ? rpcData.length : 0;
+    if (!Array.isArray(rpcData)) {
+      const { count: newCount } = await supabaseAdmin
+        .from("evacuation_orders")
+        .select("order_id", { count: "exact", head: true })
+        .eq("school_id", alert.school_id)
+        .in("status", ["pending", "in_progress"]);
+      orderCount = newCount ?? 0;
+    }
+
+    return {
+      eligible: true,
+      triggered: true,
+      already_active: false,
+      order_count: orderCount,
+      error: null,
+    };
+  } catch (err: any) {
+    return {
+      eligible: true,
+      triggered: false,
+      already_active: false,
+      order_count: 0,
+      error: err?.message || "Failed to generate evacuation plan.",
+    };
+  }
+}
+
 /**
  * Renders and broadcasts an alert to opted-in staff without inline verification buttons,
- * logging one row per recipient into public.alert_deliveries.
+ * logging one row per recipient into public.alert_deliveries, and idempotently ensuring
+ * an active evacuation plan exists for verified warning/danger alerts.
  */
 export async function broadcastAlertToOptedInStaff(params: {
   supabaseAdmin: any;
   botToken: string;
   alert: FloodAlertRow;
   note?: string;
-}): Promise<{ sent_count: number; failed_count: number }> {
+}): Promise<{
+  sent_count: number;
+  failed_count: number;
+  evacuation_plan: EvacuationPlanHookResult;
+}> {
   const { supabaseAdmin, botToken, alert, note } = params;
   const normalizedTier = String(alert.tier ?? "alert").toLowerCase().trim();
 
@@ -573,12 +684,23 @@ export async function broadcastAlertToOptedInStaff(params: {
     }
   }
 
-  return { sent_count: sentCount, failed_count: failedCount };
+  const evacuation_plan = await ensureEvacuationPlanForAlert(
+    supabaseAdmin,
+    alert
+  );
+
+  return { sent_count: sentCount, failed_count: failedCount, evacuation_plan };
 }
 
 export type ExecuteFloodAlertResult =
   | { ok: true; status: "dismissed" }
-  | { ok: true; status: "broadcast"; sent_count: number; failed_count: number }
+  | {
+      ok: true;
+      status: "broadcast";
+      sent_count: number;
+      failed_count: number;
+      evacuation_plan: EvacuationPlanHookResult;
+    }
   | { ok: false; status: 409 | 500; alreadyHandled?: boolean; error: string };
 
 /**
@@ -671,18 +793,20 @@ export async function executeFloodAlertAction(params: {
   await onClaimed?.();
 
   try {
-    const { sent_count, failed_count } = await broadcastAlertToOptedInStaff({
-      supabaseAdmin,
-      botToken,
-      alert,
-      note,
-    });
+    const { sent_count, failed_count, evacuation_plan } =
+      await broadcastAlertToOptedInStaff({
+        supabaseAdmin,
+        botToken,
+        alert,
+        note,
+      });
 
     return {
       ok: true,
       status: "broadcast",
       sent_count,
       failed_count,
+      evacuation_plan,
     };
   } catch (err: any) {
     return {

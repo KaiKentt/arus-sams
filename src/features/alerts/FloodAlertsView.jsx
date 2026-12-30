@@ -14,6 +14,8 @@ import {
   BeakerIcon,
   ArrowTrendingUpIcon,
   ArrowUturnLeftIcon,
+  ArrowRightIcon,
+  ClipboardDocumentCheckIcon,
 } from "@heroicons/react/24/outline";
 
 const DEMO_STATION_ID = "SIM-BATU-KAWA";
@@ -90,14 +92,49 @@ function formatMetric(value) {
   return Number.isFinite(num) ? `${num.toFixed(2)}m` : "—";
 }
 
+async function queryActiveEvacuationCount(schoolId) {
+  if (!schoolId) return 0;
+  try {
+    const { count, error } = await supabase
+      .from("evacuation_orders")
+      .select("order_id", { count: "exact", head: true })
+      .eq("school_id", schoolId)
+      .in("status", ["pending", "in_progress"]);
+    if (error) return 0;
+    return count ?? 0;
+  } catch {
+    return 0;
+  }
+}
+
+function formatEvacuationFeedback(plan) {
+  if (!plan || !plan.eligible) return "";
+  if (plan.triggered) {
+    return ` Evacuation list generated (${plan.order_count} task${
+      plan.order_count === 1 ? "" : "s"
+    }).`;
+  }
+  if (plan.already_active) {
+    return ` Evacuation list already active (${plan.order_count} task${
+      plan.order_count === 1 ? "" : "s"
+    }).`;
+  }
+  if (plan.error) {
+    return ` Evacuation list hook warning: ${plan.error}`;
+  }
+  return "";
+}
+
 export default function FloodAlertsView({
   schoolId,
   userRole,
   onAlertsChanged,
+  onNavigate,
 }) {
   const [pendingAlerts, setPendingAlerts] = useState([]);
   const [historyAlerts, setHistoryAlerts] = useState([]);
   const [deliveryMap, setDeliveryMap] = useState({});
+  const [activeEvacuationCount, setActiveEvacuationCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const [alertNotes, setAlertNotes] = useState({});
@@ -135,13 +172,17 @@ export default function FloodAlertsView({
     setLoading(true);
     setLoadError("");
 
-    const { data, error } = await querySchoolAlerts(schoolId);
+    const [{ data, error }, evacCount] = await Promise.all([
+      querySchoolAlerts(schoolId),
+      queryActiveEvacuationCount(schoolId),
+    ]);
     if (error) {
       setLoadError(error.message || "Failed to load flood alerts.");
       setLoading(false);
       return;
     }
 
+    setActiveEvacuationCount(evacCount);
     await applyAlertRows(data);
     setLoading(false);
     onAlertsChanged?.();
@@ -152,8 +193,13 @@ export default function FloodAlertsView({
     let cancelled = false;
 
     async function loadAlerts() {
-      const { data, error } = await querySchoolAlerts(schoolId);
+      const [{ data, error }, evacCount] = await Promise.all([
+        querySchoolAlerts(schoolId),
+        queryActiveEvacuationCount(schoolId),
+      ]);
       if (cancelled) return;
+
+      setActiveEvacuationCount(evacCount);
 
       if (error) {
         setLoadError(error.message || "Failed to load flood alerts.");
@@ -176,6 +222,18 @@ export default function FloodAlertsView({
           event: "*",
           schema: "public",
           table: "flood_alerts",
+          filter: `school_id=eq.${schoolId}`,
+        },
+        () => {
+          loadAlerts();
+        }
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "evacuation_orders",
           filter: `school_id=eq.${schoolId}`,
         },
         () => {
@@ -231,8 +289,13 @@ export default function FloodAlertsView({
         const sent = data.sent_count ?? 0;
         const failed = data.failed_count ?? 0;
         const failedSuffix = failed > 0 ? ` (${failed} failed)` : "";
+        if (data.evacuation_plan?.triggered && typeof window !== "undefined") {
+          window.dispatchEvent(new Event("evacuation_generated"));
+        }
         setActionFeedback(
-          `Simulated ${activeTier.toUpperCase()} alert auto-broadcast (${sent} sent${failedSuffix}) — no verification required.`
+          `Simulated ${activeTier.toUpperCase()} alert auto-broadcast (${sent} sent${failedSuffix}) — no verification required.${formatEvacuationFeedback(
+            data.evacuation_plan
+          )}`
         );
       } else {
         const notified = data.notified_count ?? 0;
@@ -366,8 +429,13 @@ export default function FloodAlertsView({
       });
 
       if (action === "broadcast") {
+        if (data.evacuation_plan?.triggered && typeof window !== "undefined") {
+          window.dispatchEvent(new Event("evacuation_generated"));
+        }
         setActionFeedback(
-          `Broadcast sent for ${alert.station_name}: ${data.sent_count ?? 0} sent, ${data.failed_count ?? 0} failed.`
+          `Broadcast sent for ${alert.station_name}: ${data.sent_count ?? 0} sent, ${data.failed_count ?? 0} failed.${formatEvacuationFeedback(
+            data.evacuation_plan
+          )}`
         );
       } else {
         setActionFeedback(
@@ -573,6 +641,29 @@ export default function FloodAlertsView({
               <XMarkIcon className="w-5 h-5" />
             </button>
           </div>
+        </div>
+      )}
+
+      {/* ACTIVE EVACUATION LIST STATUS */}
+      {activeEvacuationCount > 0 && (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 bg-red-50 border border-red-200 rounded-xl text-red-900 text-sm">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <ClipboardDocumentCheckIcon className="w-5 h-5 text-red-600 shrink-0" />
+            <span className="font-semibold">
+              Active Evacuation List: {activeEvacuationCount} pending/in-progress
+              asset task{activeEvacuationCount === 1 ? "" : "s"}.
+            </span>
+          </div>
+          {onNavigate && (
+            <button
+              type="button"
+              onClick={() => onNavigate("evacuation-orders")}
+              className="h-9 px-3.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer shrink-0 transition-colors"
+            >
+              Open Evacuation Tasks
+              <ArrowRightIcon className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       )}
 

@@ -307,6 +307,7 @@ function App() {
               schoolId={userSchoolId}
               userRole={userRole}
               onAlertsChanged={refreshGlobalPendingAlerts}
+              onNavigate={navigate}
             />
           )}
           {currentTab === "admin-management" && (

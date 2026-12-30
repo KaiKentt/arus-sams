@@ -3,11 +3,13 @@ import assert from 'node:assert/strict'
 import {
   MAX_CALLBACK_DATA_BYTES,
   buildHeadmasterVerificationKeyboard,
+  ensureEvacuationPlanForAlert,
   evaluateCallbackGuard,
   evaluateEscalationPolicy,
   isValidWebhookSecret,
   parseFloodAlertCallbackData,
   resolveAlertEscalation,
+  shouldTriggerEvacuationPlan,
 } from './floodAlertActions.ts'
 
 const SAMPLE_UUID = '550e8400-e29b-41d4-a716-446655440000'
@@ -233,4 +235,99 @@ test('resolveAlertEscalation queries recent history for danger and fails safe on
     { schoolId: 'school-A', stationId: 'ST-1', tier: 'danger' }
   )
   assert.equal(errDecision.requiresVerification, true)
+})
+
+test('ensureEvacuationPlanForAlert is eligible only for warning/danger and idempotent when active', async () => {
+  assert.equal(shouldTriggerEvacuationPlan('alert'), false)
+  assert.equal(shouldTriggerEvacuationPlan('warning'), true)
+  assert.equal(shouldTriggerEvacuationPlan('danger'), true)
+
+  const makeMockSupabase = ({
+    activeCount = 0,
+    rpcData = [{ order_id: 'o-1' }, { order_id: 'o-2' }],
+    rpcError = null,
+  }: {
+    activeCount?: number
+    rpcData?: any
+    rpcError?: any
+  }) => {
+    let rpcCalls = 0
+    let lastRpcArgs: any = null
+    return {
+      getRpcCalls: () => rpcCalls,
+      getLastRpcArgs: () => lastRpcArgs,
+      client: {
+        from: () => ({
+          select: () => ({
+            eq: () => ({
+              in: async () => ({ count: activeCount, error: null }),
+            }),
+          }),
+        }),
+        rpc: async (name: string, args: any) => {
+          rpcCalls += 1
+          lastRpcArgs = { name, args }
+          return { data: rpcData, error: rpcError }
+        },
+      },
+    }
+  }
+
+  // Informational alert skips evacuation generation
+  const alertMock = makeMockSupabase({})
+  const alertRes = await ensureEvacuationPlanForAlert(alertMock.client, {
+    id: 'a-1',
+    school_id: 'school-A',
+    tier: 'alert',
+  })
+  assert.equal(alertRes.eligible, false)
+  assert.equal(alertRes.triggered, false)
+  assert.equal(alertMock.getRpcCalls(), 0)
+
+  // Warning with no active orders calls generate_evacuation_plan once
+  const warnMock = makeMockSupabase({ activeCount: 0, rpcData: [{ order_id: 'o-1' }, { order_id: 'o-2' }] })
+  const warnRes = await ensureEvacuationPlanForAlert(warnMock.client, {
+    id: 'w-1',
+    school_id: 'school-A',
+    tier: 'warning',
+  })
+  assert.deepEqual(warnRes, {
+    eligible: true,
+    triggered: true,
+    already_active: false,
+    order_count: 2,
+    error: null,
+  })
+  assert.equal(warnMock.getRpcCalls(), 1)
+  assert.deepEqual(warnMock.getLastRpcArgs(), {
+    name: 'generate_evacuation_plan',
+    args: { p_school_id: 'school-A' },
+  })
+
+  // Auto-escalated danger or duplicate callback skips RPC when active orders exist
+  const dupMock = makeMockSupabase({ activeCount: 5 })
+  const dupRes = await ensureEvacuationPlanForAlert(dupMock.client, {
+    id: 'd-1',
+    school_id: 'school-A',
+    tier: 'danger',
+  })
+  assert.deepEqual(dupRes, {
+    eligible: true,
+    triggered: false,
+    already_active: true,
+    order_count: 5,
+    error: null,
+  })
+  assert.equal(dupMock.getRpcCalls(), 0)
+
+  // RPC failure returns graceful error without throwing
+  const errMock = makeMockSupabase({ activeCount: 0, rpcError: { message: 'rpc failed' } })
+  const errRes = await ensureEvacuationPlanForAlert(errMock.client, {
+    id: 'd-2',
+    school_id: 'school-A',
+    tier: 'danger',
+  })
+  assert.equal(errRes.eligible, true)
+  assert.equal(errRes.triggered, false)
+  assert.equal(errRes.error, 'rpc failed')
 })
