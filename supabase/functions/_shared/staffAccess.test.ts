@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { getCaller, staffChangeError } from './staffAccess.ts'
+import { getCaller, staffChangeError, staffDeleteError } from './staffAccess.ts'
 
 const ministry = { role: 'superadmin', school_id: null }
 const head = { role: 'headmaster', school_id: 'A' }
@@ -41,4 +41,33 @@ test('the caller is the signed-in user, not the anon key', async () => {
   assert.deepEqual(await getCaller(req('Bearer good'), admin), head)
   assert.equal(await getCaller(req('Bearer anon'), admin), null)
   assert.equal(await getCaller(req(), admin), null)
+})
+
+test('staffDeleteError enforces role, existence, tenant isolation, and self-deletion', () => {
+  const adminCaller = { id: 'admin-1', role: 'superadmin', school_id: null }
+  const headCaller = { id: 'head-1', role: 'headmaster', school_id: 'A' }
+  const teacherSame = { id: 'teach-1', role: 'standard_teacher', school_id: 'A' }
+  const teacherOther = { id: 'teach-2', role: 'standard_teacher', school_id: 'B' }
+
+  // Unauthenticated and non-admin callers refused with 403
+  for (const caller of [null, teacherSame, { id: 'asset-1', role: 'asset_teacher', school_id: 'A' }]) {
+    assert.equal(staffDeleteError(caller, teacherSame)?.status, 403)
+  }
+
+  // Missing target returns 404
+  assert.equal(staffDeleteError(adminCaller, null)?.status, 404)
+  assert.equal(staffDeleteError(headCaller, null)?.status, 404)
+
+  // Headmaster tenant isolation and cannot delete superadmin
+  assert.equal(staffDeleteError(headCaller, teacherOther)?.status, 403)
+  assert.equal(staffDeleteError(headCaller, adminCaller)?.status, 403)
+  assert.equal(staffDeleteError({ id: 'head-2', role: 'headmaster', school_id: null }, teacherSame)?.status, 403)
+
+  // Self-deletion blocked with 400
+  assert.equal(staffDeleteError(headCaller, headCaller)?.status, 400)
+  assert.equal(staffDeleteError(adminCaller, adminCaller)?.status, 400)
+
+  // Valid deletions allowed
+  assert.equal(staffDeleteError(adminCaller, teacherOther), null)
+  assert.equal(staffDeleteError(headCaller, teacherSame), null)
 })
