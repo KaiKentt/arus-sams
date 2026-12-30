@@ -1,27 +1,39 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { adminKey } from "../_shared/adminKey.ts";
+import { formatMalaysiaTimestamp } from "../_shared/notificationTemplate.ts";
+import {
+  answerTelegramCallbackQuery,
+  editTelegramMessage,
+  evaluateCallbackGuard,
+  executeFloodAlertAction,
+  isValidWebhookSecret,
+  parseFloodAlertCallbackData,
+  sendTelegramMarkdown,
+} from "../_shared/floodAlertActions.ts";
 
 const BOT_TOKEN = Deno.env.get("TELEGRAM_BOT_TOKEN") ?? "";
 const WEBHOOK_SECRET = Deno.env.get("TELEGRAM_WEBHOOK_SECRET") ?? "";
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL") ?? "";
-const SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+const SERVICE_ROLE_KEY = adminKey((name) => Deno.env.get(name));
 
-const supabase = createClient(SUPABASE_URL, SERVICE_ROLE_KEY);
-
-async function sendTelegramMessage(chatId: string, text: string) {
-  await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      chat_id: chatId,
-      text,
-      parse_mode: "Markdown",
-    }),
-  });
-}
+const supabase = createClient(SUPABASE_URL, SERVICE_ROLE_KEY, {
+  auth: {
+    autoRefreshToken: false,
+    persistSession: false,
+  },
+});
 
 function generateOtp(): string {
   const n = crypto.getRandomValues(new Uint32Array(1))[0] % 1_000_000;
   return String(n).padStart(6, "0");
+}
+
+function appendStatusLine(
+  originalText: string | undefined,
+  statusLine: string
+): string {
+  const base = (originalText ?? "").trim();
+  return base ? `${base}\n\n${statusLine}` : statusLine;
 }
 
 Deno.serve(async (req) => {
@@ -30,11 +42,183 @@ Deno.serve(async (req) => {
   }
 
   const secretHeader = req.headers.get("X-Telegram-Bot-Api-Secret-Token");
-  if (!WEBHOOK_SECRET || secretHeader !== WEBHOOK_SECRET) {
-    return new Response("Forbidden", { status: 403 });
+  if (!isValidWebhookSecret(secretHeader, WEBHOOK_SECRET)) {
+    return new Response("Unauthorized", { status: 401 });
   }
 
   const update = await req.json();
+
+  // ---------------------------------------------------------------------------
+  // 1. Inline keyboard callback_query handler (fa:b:<alert_id> / fa:d:<alert_id>)
+  // ---------------------------------------------------------------------------
+  if (update?.callback_query) {
+    const cb = update.callback_query;
+    const callbackQueryId: string = String(cb.id ?? "");
+    const callbackData: unknown = cb.data;
+    const fromId = cb.from?.id != null ? String(cb.from.id) : null;
+    const chatId =
+      cb.message?.chat?.id != null ? String(cb.message.chat.id) : null;
+    const messageId =
+      typeof cb.message?.message_id === "number"
+        ? cb.message.message_id
+        : null;
+    const originalText: string | undefined = cb.message?.text;
+
+    const parsed = parseFloodAlertCallbackData(callbackData);
+    if (!parsed) {
+      await answerTelegramCallbackQuery(BOT_TOKEN, callbackQueryId);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+
+    try {
+      // Require the button presser to match the chat that received the ping.
+      let caller = null;
+      if (fromId && (!chatId || chatId === fromId)) {
+        const { data: staffRow } = await supabase
+          .from("staff")
+          .select("id, role, school_id, full_name, telegram_chat_id")
+          .eq("telegram_chat_id", fromId)
+          .maybeSingle();
+        caller = staffRow ?? null;
+      }
+
+      const { data: alert, error: alertError } = await supabase
+        .from("flood_alerts")
+        .select(
+          "id, school_id, status, tier, station_id, station_name, water_level_m, threshold_m, message, created_at"
+        )
+        .eq("id", parsed.alertId)
+        .maybeSingle();
+
+      if (alertError) throw alertError;
+
+      const guard = evaluateCallbackGuard(caller, alert);
+      if (!guard.ok) {
+        if (guard.reason === "unauthorized") {
+          await answerTelegramCallbackQuery(
+            BOT_TOKEN,
+            callbackQueryId,
+            guard.toast,
+            true
+          );
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+
+        if (guard.reason === "not_found") {
+          await answerTelegramCallbackQuery(
+            BOT_TOKEN,
+            callbackQueryId,
+            guard.toast,
+            true
+          );
+          if (chatId && messageId) {
+            await editTelegramMessage(
+              BOT_TOKEN,
+              chatId,
+              messageId,
+              appendStatusLine(originalText, "ℹ️ Alert no longer exists.")
+            );
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+
+        // already_handled
+        await answerTelegramCallbackQuery(
+          BOT_TOKEN,
+          callbackQueryId,
+          "Already handled"
+        );
+        if (chatId && messageId) {
+          await editTelegramMessage(
+            BOT_TOKEN,
+            chatId,
+            messageId,
+            appendStatusLine(
+              originalText,
+              `ℹ️ Already handled (${guard.status}).`
+            )
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+
+      let answered = false;
+      const result = await executeFloodAlertAction({
+        supabaseAdmin: supabase,
+        botToken: BOT_TOKEN,
+        alert: alert!,
+        caller: caller!,
+        action: parsed.action,
+        note: "",
+        onClaimed: async () => {
+          answered = true;
+          await answerTelegramCallbackQuery(
+            BOT_TOKEN,
+            callbackQueryId,
+            parsed.action === "broadcast"
+              ? "Broadcasting flood alert..."
+              : "Alert dismissed."
+          );
+        },
+      });
+
+      if (!answered) {
+        await answerTelegramCallbackQuery(
+          BOT_TOKEN,
+          callbackQueryId,
+          result.ok
+            ? "Done."
+            : result.alreadyHandled
+            ? "Already handled"
+            : "Action failed. Try again.",
+          !result.ok && !result.alreadyHandled
+        );
+      }
+
+      if (!result.ok && result.alreadyHandled) {
+        if (chatId && messageId) {
+          await editTelegramMessage(
+            BOT_TOKEN,
+            chatId,
+            messageId,
+            appendStatusLine(originalText, "ℹ️ Already handled.")
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+
+      if (result.ok && chatId && messageId) {
+        const actorName = caller?.full_name || "Headmaster";
+        const actedAt = formatMalaysiaTimestamp(new Date().toISOString());
+        const statusLine =
+          result.status === "broadcast"
+            ? `✅ Broadcasted by ${actorName} (${result.sent_count} sent${
+                result.failed_count > 0 ? `, ${result.failed_count} failed` : ""
+              }) — ${actedAt}`
+            : `❌ Dismissed by ${actorName} — ${actedAt}`;
+
+        await editTelegramMessage(
+          BOT_TOKEN,
+          chatId,
+          messageId,
+          appendStatusLine(originalText, statusLine)
+        );
+      }
+    } catch {
+      await answerTelegramCallbackQuery(
+        BOT_TOKEN,
+        callbackQueryId,
+        "Something went wrong. Please review in Arus-SAMS.",
+        true
+      );
+    }
+
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. Onboarding /start <token> message handler
+  // ---------------------------------------------------------------------------
   const message = update?.message;
   const text: string | undefined = message?.text;
   const chatId = message?.chat?.id ? String(message.chat.id) : null;
@@ -48,7 +232,8 @@ Deno.serve(async (req) => {
     const token = parts[1];
 
     if (!token) {
-      await sendTelegramMessage(
+      await sendTelegramMarkdown(
+        BOT_TOKEN,
         chatId,
         "Welcome to *Arus-SAMS Alert Bot*. Please scan the QR code on your Arus-SAMS activation screen to link your account."
       );
@@ -62,7 +247,8 @@ Deno.serve(async (req) => {
       .maybeSingle();
 
     if (error || !staffRow) {
-      await sendTelegramMessage(
+      await sendTelegramMarkdown(
+        BOT_TOKEN,
         chatId,
         "This activation link is invalid or already used. Please refresh your QR code on the Arus-SAMS activation page."
       );
@@ -84,14 +270,16 @@ Deno.serve(async (req) => {
       .eq("id", staffRow.id);
 
     if (updateErr) {
-      await sendTelegramMessage(
+      await sendTelegramMarkdown(
+        BOT_TOKEN,
         chatId,
         "Could not complete linking right now. Please try again in a moment."
       );
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     }
 
-    await sendTelegramMessage(
+    await sendTelegramMarkdown(
+      BOT_TOKEN,
       chatId,
       `*Arus-SAMS Account Verification*\n\nYour 6-digit verification code is:\n\`${otpCode}\`\n\nIt expires in *15 minutes*. Enter this code and set your new password on the activation page.`
     );
