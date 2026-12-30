@@ -18,6 +18,76 @@ const corsHeaders = {
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+const SIMULATED_TIERS: Record<
+  "alert" | "warning" | "danger",
+  { water_level_m: number; threshold_m: number }
+> = {
+  alert: { water_level_m: 3.65, threshold_m: 3.5 },
+  warning: { water_level_m: 4.15, threshold_m: 4.0 },
+  danger: { water_level_m: 4.85, threshold_m: 4.5 },
+};
+
+async function notifyHeadmastersForPendingAlert(
+  supabaseAdmin: any,
+  botToken: string,
+  alert: {
+    school_id: string;
+    tier: string;
+    station_name: string;
+    water_level_m: number | string;
+    threshold_m: number | string;
+    message: string | null;
+    created_at?: string | null;
+  }
+): Promise<{ notifiedCount: number; failedCount: number }> {
+  const [{ data: schoolRow }, { data: headmasters, error: hmError }, template] =
+    await Promise.all([
+      supabaseAdmin
+        .from("schools")
+        .select("school_name")
+        .eq("school_id", alert.school_id)
+        .maybeSingle(),
+      supabaseAdmin
+        .from("staff")
+        .select("id, full_name, telegram_chat_id")
+        .eq("school_id", alert.school_id)
+        .eq("role", "headmaster")
+        .not("telegram_chat_id", "is", null),
+      loadNotificationTemplate(supabaseAdmin, ["flood_pending_headmaster"]),
+    ]);
+
+  if (hmError) throw hmError;
+
+  const text = renderNotificationTemplate(template.message_body, {
+    tier: String(alert.tier ?? "alert"),
+    schoolName: schoolRow?.school_name ?? "",
+    stationName: alert.station_name,
+    waterLevel: alert.water_level_m,
+    threshold: alert.threshold_m,
+    message: alert.message,
+    note: "",
+    createdAt: formatMalaysiaTimestamp(alert.created_at),
+  });
+
+  let notifiedCount = 0;
+  let failedCount = 0;
+
+  for (const hm of headmasters ?? []) {
+    const result = await sendTelegramMarkdown(
+      botToken,
+      hm.telegram_chat_id,
+      text
+    );
+    if (result.status === "sent") {
+      notifiedCount += 1;
+    } else {
+      failedCount += 1;
+    }
+  }
+
+  return { notifiedCount, failedCount };
+}
+
 function jsonResponse(body: Record<string, unknown>, status: number) {
   return new Response(JSON.stringify(body), {
     status,
@@ -88,6 +158,8 @@ serve(async (req) => {
     let body: {
       mode?: unknown;
       alert_id?: unknown;
+      school_id?: unknown;
+      tier?: unknown;
       action?: unknown;
       note?: unknown;
     };
@@ -140,50 +212,8 @@ serve(async (req) => {
         );
       }
 
-      const [{ data: schoolRow }, { data: headmasters, error: hmError }, template] =
-        await Promise.all([
-          supabaseAdmin
-            .from("schools")
-            .select("school_name")
-            .eq("school_id", alert.school_id)
-            .maybeSingle(),
-          supabaseAdmin
-            .from("staff")
-            .select("id, full_name, telegram_chat_id")
-            .eq("school_id", alert.school_id)
-            .eq("role", "headmaster")
-            .not("telegram_chat_id", "is", null),
-          loadNotificationTemplate(supabaseAdmin, ["flood_pending_headmaster"]),
-        ]);
-
-      if (hmError) throw hmError;
-
-      const text = renderNotificationTemplate(template.message_body, {
-        tier: String(alert.tier ?? "alert"),
-        schoolName: schoolRow?.school_name ?? "",
-        stationName: alert.station_name,
-        waterLevel: alert.water_level_m,
-        threshold: alert.threshold_m,
-        message: alert.message,
-        note: "",
-        createdAt: formatMalaysiaTimestamp(alert.created_at),
-      });
-
-      let notifiedCount = 0;
-      let failedCount = 0;
-
-      for (const hm of headmasters ?? []) {
-        const result = await sendTelegramMarkdown(
-          botToken,
-          hm.telegram_chat_id,
-          text
-        );
-        if (result.status === "sent") {
-          notifiedCount += 1;
-        } else {
-          failedCount += 1;
-        }
-      }
+      const { notifiedCount, failedCount } =
+        await notifyHeadmastersForPendingAlert(supabaseAdmin, botToken, alert);
 
       // Do not write alert_deliveries rows or change flood_alerts.status for verification pings.
       return jsonResponse(
@@ -219,29 +249,18 @@ serve(async (req) => {
 
     const callerId = userData.user.id;
 
-    const alertId =
-      typeof body?.alert_id === "string" ? body.alert_id.trim() : "";
     const action = typeof body?.action === "string" ? body.action.trim() : "";
 
-    if (!UUID_REGEX.test(alertId)) {
-      return jsonResponse({ error: "A valid alert_id (UUID) is required." }, 400);
-    }
-
-    if (action !== "broadcast" && action !== "dismiss") {
+    if (
+      action !== "broadcast" &&
+      action !== "dismiss" &&
+      action !== "simulate"
+    ) {
       return jsonResponse(
-        { error: 'action must be "broadcast" or "dismiss".' },
+        { error: 'action must be "broadcast", "dismiss", or "simulate".' },
         400
       );
     }
-
-    if (
-      body.note !== undefined &&
-      body.note !== null &&
-      typeof body.note !== "string"
-    ) {
-      return jsonResponse({ error: "note must be a string." }, 400);
-    }
-    const trimmedNote = typeof body.note === "string" ? body.note.trim() : "";
 
     // Verify caller role (public.staff.id === auth.users.id)
     const { data: caller, error: callerError } = await supabaseAdmin
@@ -264,6 +283,103 @@ serve(async (req) => {
         403
       );
     }
+
+    // Simulate test alert flow (for live viva demos & testing)
+    if (action === "simulate") {
+      const targetSchoolId =
+        typeof body?.school_id === "string" ? body.school_id.trim() : "";
+      if (!UUID_REGEX.test(targetSchoolId)) {
+        return jsonResponse(
+          { error: "A valid school_id (UUID) is required." },
+          400
+        );
+      }
+
+      const simDenied = floodAlertDispatchError(caller, targetSchoolId);
+      if (simDenied) {
+        return jsonResponse({ error: simDenied.error }, simDenied.status);
+      }
+
+      const rawTier =
+        body?.tier === undefined || body?.tier === null || body?.tier === ""
+          ? "danger"
+          : typeof body.tier === "string"
+          ? body.tier.trim().toLowerCase()
+          : "";
+
+      if (
+        rawTier !== "alert" &&
+        rawTier !== "warning" &&
+        rawTier !== "danger"
+      ) {
+        return jsonResponse(
+          { error: 'tier must be "alert", "warning", or "danger".' },
+          400
+        );
+      }
+
+      if (!botToken) {
+        return jsonResponse(
+          { error: "TELEGRAM_BOT_TOKEN is not configured." },
+          500
+        );
+      }
+
+      const preset = SIMULATED_TIERS[rawTier];
+
+      const { data: insertedAlert, error: insertAlertError } =
+        await supabaseAdmin
+          .from("flood_alerts")
+          .insert({
+            school_id: targetSchoolId,
+            status: "pending_verification",
+            tier: rawTier,
+            station_id: "TEST-DEMO",
+            station_name: "Batu Kawa (Simulated)",
+            water_level_m: preset.water_level_m,
+            threshold_m: preset.threshold_m,
+            message: "SIMULATED TEST: Manual demo trigger from Arus-SAMS.",
+          })
+          .select(
+            "id, school_id, status, tier, station_id, station_name, water_level_m, threshold_m, message, created_at"
+          )
+          .single();
+
+      if (insertAlertError) throw insertAlertError;
+
+      const { notifiedCount, failedCount } =
+        await notifyHeadmastersForPendingAlert(
+          supabaseAdmin,
+          botToken,
+          insertedAlert
+        );
+
+      return jsonResponse(
+        {
+          ok: true,
+          action: "simulate",
+          alert_id: insertedAlert.id,
+          notified_count: notifiedCount,
+          failed_count: failedCount,
+        },
+        200
+      );
+    }
+
+    const alertId =
+      typeof body?.alert_id === "string" ? body.alert_id.trim() : "";
+    if (!UUID_REGEX.test(alertId)) {
+      return jsonResponse({ error: "A valid alert_id (UUID) is required." }, 400);
+    }
+
+    if (
+      body.note !== undefined &&
+      body.note !== null &&
+      typeof body.note !== "string"
+    ) {
+      return jsonResponse({ error: "note must be a string." }, 400);
+    }
+    const trimmedNote = typeof body.note === "string" ? body.note.trim() : "";
 
     // Fetch flood alert and enforce tenant isolation + pending status
     const { data: alert, error: alertError } = await supabaseAdmin

@@ -11,6 +11,7 @@ import {
   ExclamationTriangleIcon,
   ClockIcon,
   XMarkIcon,
+  BeakerIcon,
 } from "@heroicons/react/24/outline";
 
 async function extractFunctionError(error, fallbackMessage) {
@@ -97,6 +98,8 @@ export default function FloodAlertsView({
   const [loadError, setLoadError] = useState("");
   const [alertNotes, setAlertNotes] = useState({});
   const [processingAlertId, setProcessingAlertId] = useState(null);
+  const [simulateTier, setSimulateTier] = useState("danger");
+  const [simulating, setSimulating] = useState(false);
   const [actionError, setActionError] = useState("");
   const [actionFeedback, setActionFeedback] = useState("");
 
@@ -186,6 +189,50 @@ export default function FloodAlertsView({
     const timer = window.setTimeout(() => setActionFeedback(""), 6000);
     return () => window.clearTimeout(timer);
   }, [actionFeedback]);
+
+  const handleSimulateAlert = async () => {
+    if (simulating || !schoolId) return;
+
+    setSimulating(true);
+    setActionError("");
+    setActionFeedback("");
+
+    try {
+      const { data, error } = await supabase.functions.invoke(
+        "dispatch-flood-alert",
+        {
+          body: {
+            action: "simulate",
+            school_id: schoolId,
+            tier: simulateTier,
+          },
+        }
+      );
+
+      if (error || !data?.ok) {
+        const message = await extractFunctionError(
+          error,
+          data?.error || "Failed to simulate test flood alert."
+        );
+        setActionError(message);
+        return;
+      }
+
+      const notified = data.notified_count ?? 0;
+      const failed = data.failed_count ?? 0;
+      const hmLabel = notified === 1 ? "headmaster" : "headmasters";
+      const failedSuffix = failed > 0 ? ` (${failed} failed)` : "";
+
+      setActionFeedback(
+        `Simulated ${simulateTier.toUpperCase()} alert created. Telegram ping sent to ${notified} ${hmLabel}${failedSuffix}.`
+      );
+      await refreshAlerts();
+    } catch (err) {
+      setActionError(err?.message || "Failed to simulate test flood alert.");
+    } finally {
+      setSimulating(false);
+    }
+  };
 
   const handleDispatchAlert = async (alert, action) => {
     if (processingAlertId) return;
@@ -286,18 +333,48 @@ export default function FloodAlertsView({
             </div>
           </div>
 
-          <Button
-            type="button"
-            variant="secondary"
-            disabled={loading}
-            onClick={refreshAlerts}
-            className="px-4 py-2 text-sm self-start md:self-auto"
-          >
-            <ArrowPathIcon
-              className={`w-4 h-4 ${loading ? "animate-spin" : ""}`}
-            />
-            Refresh
-          </Button>
+          <div className="flex flex-wrap items-center gap-2 self-start md:self-auto">
+            {canVerifyAlerts && (
+              <>
+                <select
+                  aria-label="Simulated alert tier"
+                  value={simulateTier}
+                  onChange={(e) => setSimulateTier(e.target.value)}
+                  disabled={simulating}
+                  className="h-10 px-3 rounded-xl border border-slate-300 bg-white text-sm font-semibold text-slate-700 shadow-xs whitespace-nowrap focus:ring-2 focus:ring-teal-500/30 focus:border-teal-600 outline-none disabled:opacity-50 cursor-pointer"
+                >
+                  <option value="alert">Alert</option>
+                  <option value="warning">Warning</option>
+                  <option value="danger">Danger</option>
+                </select>
+                <button
+                  type="button"
+                  disabled={simulating}
+                  onClick={handleSimulateAlert}
+                  className="h-10 px-3.5 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 hover:border-amber-400 text-amber-900 text-sm font-semibold shadow-xs inline-flex items-center justify-center gap-2 whitespace-nowrap transition-all duration-200 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus:ring-2 focus:ring-offset-1 focus:ring-amber-400"
+                >
+                  {simulating ? (
+                    <ArrowPathIcon className="w-4 h-4 animate-spin shrink-0" />
+                  ) : (
+                    <BeakerIcon className="w-4 h-4 shrink-0" />
+                  )}
+                  {simulating ? "Simulating..." : "Simulate Test Alert"}
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              disabled={loading}
+              onClick={refreshAlerts}
+              className="h-10 px-3.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 hover:border-slate-400 text-slate-700 text-sm font-semibold shadow-xs inline-flex items-center justify-center gap-2 whitespace-nowrap transition-all duration-200 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus:ring-2 focus:ring-offset-1 focus:ring-slate-400"
+            >
+              <ArrowPathIcon
+                className={`w-4 h-4 shrink-0 ${loading ? "animate-spin" : ""}`}
+              />
+              Refresh
+            </button>
+          </div>
         </div>
       </Card>
 
