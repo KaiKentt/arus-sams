@@ -49,6 +49,20 @@ export function staffDeleteError(
   return null
 }
 
+/** HTTP status and reason a flood-alert verification/dispatch request is refused, or null when allowed. */
+export function floodAlertDispatchError(
+  caller: StaffRow | null,
+  alertSchoolId: string | null
+): { status: 403; error: string } | null {
+  if (!caller || (caller.role !== 'headmaster' && caller.role !== 'superadmin')) {
+    return { status: 403, error: 'Only a Headmaster or Ministry admin can verify or dispatch flood alerts.' }
+  }
+  if (caller.role === 'headmaster' && (!caller.school_id || alertSchoolId !== caller.school_id)) {
+    return { status: 403, error: 'A Headmaster can only verify flood alerts for their own school.' }
+  }
+  return null
+}
+
 /** The staff row of the signed-in user, or null. The public anon key alone is not a user. */
 export async function getCaller(req: Request, supabaseAdmin: any): Promise<StaffRow | null> {
   const token = (req.headers.get('Authorization') ?? '').replace(/^Bearer\s+/i, '')

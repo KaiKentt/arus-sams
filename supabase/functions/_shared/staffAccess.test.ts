@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { getCaller, staffChangeError, staffDeleteError } from './staffAccess.ts'
+import { getCaller, staffChangeError, staffDeleteError, floodAlertDispatchError } from './staffAccess.ts'
 
 const ministry = { role: 'superadmin', school_id: null }
 const head = { role: 'headmaster', school_id: 'A' }
@@ -70,4 +70,21 @@ test('staffDeleteError enforces role, existence, tenant isolation, and self-dele
   // Valid deletions allowed
   assert.equal(staffDeleteError(adminCaller, teacherOther), null)
   assert.equal(staffDeleteError(headCaller, teacherSame), null)
+})
+
+test('floodAlertDispatchError enforces role and school ownership', () => {
+  const adminCaller = { id: 'admin-1', role: 'superadmin', school_id: null }
+  const headCaller = { id: 'head-1', role: 'headmaster', school_id: 'A' }
+  const teacherCaller = { id: 'teach-1', role: 'standard_teacher', school_id: 'A' }
+
+  for (const caller of [null, teacherCaller, { id: 'asset-1', role: 'asset_teacher', school_id: 'A' }]) {
+    assert.equal(floodAlertDispatchError(caller, 'A')?.status, 403)
+  }
+
+  assert.equal(floodAlertDispatchError(headCaller, 'B')?.status, 403)
+  assert.equal(floodAlertDispatchError({ id: 'head-2', role: 'headmaster', school_id: null }, 'A')?.status, 403)
+
+  assert.equal(floodAlertDispatchError(headCaller, 'A'), null)
+  assert.equal(floodAlertDispatchError(adminCaller, 'A'), null)
+  assert.equal(floodAlertDispatchError(adminCaller, 'B'), null)
 })

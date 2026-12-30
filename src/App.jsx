@@ -162,6 +162,7 @@ function App() {
           {currentTab === "admin-management" && (
             <AdminDashboard
               schoolId={userSchoolId}
+              userRole={userRole}
               onNavigate={setCurrentTab}
             />
           )}
