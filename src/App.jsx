@@ -11,6 +11,7 @@ import TopMobileBar from "./components/TopMobileBar";
 // --- 3. FEATURE MODULES ---
 // Auth Identity
 import Auth from "./features/auth/Auth";
+import AccountActivation from "./features/auth/AccountActivation";
 import UserProfile from "./features/auth/UserProfile";
 import ForgotPassword from "./features/auth/ForgotPassword";
 import UpdatePassword from "./features/auth/UpdatePassword";
@@ -63,9 +64,12 @@ function App() {
     session,
     userRole,
     userSchoolId,
+    mustChangePassword,
+    authChecking,
     handleDemoLogin,
     handleSignOut,
     handleSessionUpdate,
+    handleActivationComplete,
   } = useArusAuth(setCurrentTab);
 
   // Listen for Supabase PASSWORD_RECOVERY event when user arrives from email link
@@ -103,6 +107,30 @@ function App() {
       return <ForgotPassword navigate={navigate} />;
     }
     return <Auth onDemoLogin={handleDemoLogin} navigate={navigate} />;
+  }
+
+  // --- VERIFY ACCOUNT STATUS BEFORE SHOWING DASHBOARD ---
+  if (authChecking) {
+    return (
+      <div className="min-h-screen w-full flex flex-col items-center justify-center bg-slate-50 gap-3">
+        <div className="w-9 h-9 border-4 border-teal-600 border-t-transparent rounded-full animate-spin" />
+        <p className="text-sm font-semibold text-slate-600">
+          Verifying account status...
+        </p>
+      </div>
+    );
+  }
+
+  // --- ACCOUNT ACTIVATION GUARD (BLOCKS MAIN DASHBOARD UNTIL COMPLETE) ---
+  if (mustChangePassword) {
+    return (
+      <AccountActivation
+        session={session}
+        onSessionUpdate={handleSessionUpdate}
+        onActivationComplete={handleActivationComplete}
+        onSignOut={handleSignOut}
+      />
+    );
   }
 
   // --- MAIN UI RENDER (AUTHENTICATED) ---
