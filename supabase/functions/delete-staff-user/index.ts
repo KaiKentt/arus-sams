@@ -1,7 +1,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { adminKey } from "../_shared/adminKey.ts";
-import { staffDeleteError } from "../_shared/staffAccess.ts";
+import { deleteStaffAccount, staffDeleteError } from "../_shared/staffAccess.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -108,64 +108,14 @@ serve(async (req) => {
       return jsonResponse({ error: "You cannot delete your own account." }, 400);
     }
 
-    // 5. Delete public.staff row first so FK constraints abort before deleting Auth user
-    const { error: deleteStaffError } = await supabaseAdmin
-      .from("staff")
-      .delete()
-      .eq("id", target!.id);
-
-    if (deleteStaffError) {
-      const isFkViolation =
-        deleteStaffError.code === "23503" ||
-        /foreign key/i.test(deleteStaffError.message ?? "");
-
-      if (isFkViolation) {
-        return jsonResponse(
-          {
-            error:
-              "Cannot delete this staff member because they are still referenced by existing records (e.g. assets, inspections, or history logs). Reassign or remove those references first.",
-            details: deleteStaffError.message,
-          },
-          409
-        );
-      }
-
-      return jsonResponse(
-        { error: `Failed to delete staff profile: ${deleteStaffError.message}` },
-        500
-      );
-    }
-
-    // 6. Delete corresponding auth.users record (idempotent if already missing)
-    if (targetAuthUserId) {
-      const { error: deleteAuthError } =
-        await supabaseAdmin.auth.admin.deleteUser(targetAuthUserId);
-
-      if (deleteAuthError) {
-        const isAlreadyAbsent =
-          deleteAuthError.status === 404 ||
-          deleteAuthError.code === "user_not_found" ||
-          /user not found/i.test(deleteAuthError.message ?? "");
-
-        if (!isAlreadyAbsent) {
-          return jsonResponse(
-            {
-              error:
-                deleteAuthError.message ||
-                "Staff profile was deleted, but deleting the Auth account failed.",
-              partial_delete: true,
-            },
-            500
-          );
-        }
-      }
-    }
+    // 5. Delete the login first (disabled instead when asset history needs it), then the staff profile
+    await deleteStaffAccount(supabaseAdmin, targetAuthUserId);
 
     return jsonResponse(
       {
         ok: true,
         deleted_staff_id: target!.id,
-        deleted_auth_user_id: targetAuthUserId ?? null,
+        deleted_auth_user_id: targetAuthUserId,
       },
       200
     );

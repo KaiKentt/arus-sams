@@ -63,6 +63,22 @@ export function floodAlertDispatchError(
   return null
 }
 
+/**
+ * Deletes the login first, then the staff profile, so a failure never leaves a login without a profile.
+ * Assets and move requests keep the ID of who requested or approved them, and the database refuses to delete such a
+ * login. Then it is soft deleted: it can never sign in again, and the email can be used for a new account.
+ */
+export async function deleteStaffAccount(supabaseAdmin: any, userId: string): Promise<void> {
+  const { error } = await supabaseAdmin.auth.admin.deleteUser(userId)
+  // 404: the login is already gone, so only the profile is left.
+  if (error && error.status !== 404) {
+    const { error: softError } = await supabaseAdmin.auth.admin.deleteUser(userId, true)
+    if (softError) throw softError
+  }
+  const { error: staffError } = await supabaseAdmin.from('staff').delete().eq('id', userId)
+  if (staffError) throw staffError
+}
+
 /** The staff row of the signed-in user, or null. The public anon key alone is not a user. */
 export async function getCaller(req: Request, supabaseAdmin: any): Promise<StaffRow | null> {
   const token = (req.headers.get('Authorization') ?? '').replace(/^Bearer\s+/i, '')

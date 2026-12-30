@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { getCaller, staffChangeError, staffDeleteError, floodAlertDispatchError } from './staffAccess.ts'
+import { deleteStaffAccount, getCaller, staffChangeError, staffDeleteError, floodAlertDispatchError } from './staffAccess.ts'
 
 const ministry = { role: 'superadmin', school_id: null }
 const head = { role: 'headmaster', school_id: 'A' }
@@ -87,4 +87,47 @@ test('floodAlertDispatchError enforces role and school ownership', () => {
   assert.equal(floodAlertDispatchError(headCaller, 'A'), null)
   assert.equal(floodAlertDispatchError(adminCaller, 'A'), null)
   assert.equal(floodAlertDispatchError(adminCaller, 'B'), null)
+})
+
+/** A fake admin client that records its calls. `hard` and `soft` are the errors of each kind of login delete. */
+function fakeAdmin(errors: { hard?: unknown; soft?: unknown; staff?: unknown } = {}) {
+  const calls: string[] = []
+  const admin = {
+    auth: {
+      admin: {
+        deleteUser: async (_id: string, soft = false) => {
+          calls.push(soft ? 'soft' : 'hard')
+          return { error: (soft ? errors.soft : errors.hard) ?? null }
+        },
+      },
+    },
+    from: (table: string) => ({
+      delete: () => ({ eq: async () => (calls.push(table), { error: errors.staff ?? null }) }),
+    }),
+  }
+  return { admin, calls }
+}
+
+test('deleting removes the login first, then the profile', async () => {
+  const { admin, calls } = fakeAdmin()
+  await deleteStaffAccount(admin, 't')
+  assert.deepEqual(calls, ['hard', 'staff'])
+})
+
+test('a login with asset history is soft deleted', async () => {
+  const { admin, calls } = fakeAdmin({ hard: { status: 500 } })
+  await deleteStaffAccount(admin, 't')
+  assert.deepEqual(calls, ['hard', 'soft', 'staff'])
+})
+
+test('a login that is already gone still removes the profile', async () => {
+  const { admin, calls } = fakeAdmin({ hard: { status: 404 } })
+  await deleteStaffAccount(admin, 't')
+  assert.deepEqual(calls, ['hard', 'staff'])
+})
+
+test('the profile stays when the login cannot be deleted', async () => {
+  const { admin, calls } = fakeAdmin({ hard: { status: 500 }, soft: new Error('no') })
+  await assert.rejects(deleteStaffAccount(admin, 't'))
+  assert.deepEqual(calls, ['hard', 'soft'])
 })
